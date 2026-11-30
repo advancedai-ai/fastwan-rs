@@ -437,12 +437,16 @@ async function runChecks() {
 }
 
 // ---- throughput -------------------------------------------------------------
+let deviceLost = null;
 const RATES = {};
+// One call per submission: on a slow GPU a single full-size call can take a
+// second, and several in one command buffer trip the OS's GPU watchdog
+// (device lost). Per-call submits cost microseconds on fast GPUs.
 async function timeIt(fn, iters) {
   fn(); flush(); await device.queue.onSubmittedWorkDone();
   const t0 = performance.now();
-  for (let i = 0; i < iters; i++) fn();
-  flush(); await device.queue.onSubmittedWorkDone();
+  for (let i = 0; i < iters; i++) { fn(); flush(); }
+  await device.queue.onSubmittedWorkDone();
   return (performance.now() - t0) / iters;
 }
 async function runBench() {
@@ -494,7 +498,11 @@ async function runBench() {
     }
     renderEstimate();
   } catch (err) {
-    const tr = document.createElement("tr"); tr.innerHTML = `<td colspan="4" class="err"></td>`; tr.firstChild.textContent = "Benchmark failed: " + (err.message ?? err); body.append(tr);
+    // After a device loss the next WebGPU call throws something unrelated
+    // (e.g. "Range consisting of offset and length are out of bounds"):
+    // report the loss and its reason instead.
+    const why = deviceLost ? `the GPU device was lost (${deviceLost})` : (err.message ?? err);
+    const tr = document.createElement("tr"); tr.innerHTML = `<td colspan="4" class="err"></td>`; tr.firstChild.textContent = "Benchmark failed: " + why; body.append(tr);
   }
   $("bench-run").disabled = false; $("bench-run").textContent = "Run again";
 }
@@ -541,7 +549,7 @@ async function boot() {
     const want = ["maxStorageBufferBindingSize", "maxBufferSize", "maxComputeWorkgroupStorageSize", "maxComputeInvocationsPerWorkgroup", "maxComputeWorkgroupSizeX", "maxComputeWorkgroupSizeY"];
     const requiredLimits = {}; for (const k of want) requiredLimits[k] = adapter.limits[k];
     device = await adapter.requestDevice({ requiredLimits });
-    device.lost.then((i) => { $("dev-state").className = "pill bad"; $("dev-state").textContent = "device lost"; $("dev-err").hidden = false; $("dev-err").textContent = i.message; });
+    device.lost.then((i) => { deviceLost = `${i.reason}: ${i.message}`; $("dev-state").className = "pill bad"; $("dev-state").textContent = "device lost"; $("dev-err").hidden = false; $("dev-err").textContent = i.message; });
     attnBK = device.limits.maxComputeWorkgroupStorageSize >= 32768 ? 32 : 16;
     flashOK = device.limits.maxComputeWorkgroupStorageSize >= FLASH_SHARED;
     dummy = device.createBuffer({ size: 16, usage: GPUBufferUsage.STORAGE });
