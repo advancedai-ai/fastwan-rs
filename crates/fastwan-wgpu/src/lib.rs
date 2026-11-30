@@ -54,6 +54,10 @@ const FLASH_SHARED: u32 = 2048 * 4 + 4160 * 4 + 5 * 64 * 4;
 
 /// Submit after this many recorded dispatches.
 const BATCH: usize = 64;
+/// Work per submission at most (see [`WgpuOptions::submit_flops`]): 0.25
+/// TFLOP is ~0.3 s on a GPU that runs these kernels at 0.9 TFLOP/s and
+/// ~25 ms on an RTX 4090, under any OS's GPU watchdog either way.
+pub const SUBMIT_FLOPS: f64 = 2.5e11;
 /// Max workgroups per dispatch dimension (WebGPU default limit).
 const MAX_DIM: u32 = 65535;
 
@@ -247,6 +251,10 @@ pub struct WgpuOptions {
     /// fewer per submission, so no one command buffer runs long enough for
     /// the OS's GPU watchdog.
     pub submit_every: Option<usize>,
+    /// Also submit once the recorded work reaches this many FLOPs (`None` =
+    /// [`SUBMIT_FLOPS`]): on a slow GPU one 832×480 FFN GEMM is ~1 s, so 64
+    /// dispatches could run far past the watchdog (`FASTWAN_WGPU_SUBMIT_GFLOP`).
+    pub submit_flops: Option<f64>,
 }
 
 impl WgpuOptions {
@@ -258,6 +266,10 @@ impl WgpuOptions {
             linear: num("FASTWAN_WGPU_LINEAR"),
             flash: num("FASTWAN_WGPU_FLASH"),
             submit_every: None,
+            submit_flops: std::env::var("FASTWAN_WGPU_SUBMIT_GFLOP")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .map(|g| g * 1e9),
         }
     }
 }
@@ -287,6 +299,8 @@ enum Quant {
 struct Pending {
     enc: Option<wgpu::CommandEncoder>,
     n: usize,
+    /// Estimated FLOPs recorded since the last submission ([`Wgpu::work`]).
+    work: f64,
 }
 
 pub struct Wgpu {
@@ -310,6 +324,7 @@ pub struct Wgpu {
     linear_variant: u32,
     /// Dispatches per submission.
     batch: usize,
+    submit_flops: f64,
     /// f16 math kernels (adapter has `shader-f16` and f16 mode is on).
     f16: bool,
     /// f16 GEMMs too (f16 mode is not attention-only).
@@ -451,13 +466,18 @@ impl Wgpu {
             flash_variant,
             linear_variant,
             batch: opts.submit_every.unwrap_or(BATCH).max(1),
+            submit_flops: opts.submit_flops.unwrap_or(SUBMIT_FLOPS),
             f16,
             f16_linear: f16 && !opts.f16_attn_only,
             pipelines: Mutex::new(HashMap::new()),
             names: Mutex::new(HashMap::new()),
             tag: Mutex::new(None),
             prof,
-            pending: Mutex::new(Pending { enc: None, n: 0 }),
+            pending: Mutex::new(Pending {
+                enc: None,
+                n: 0,
+                work: 0.0,
+            }),
             fault,
             keepalive: std::sync::atomic::AtomicBool::new(true),
             dummy,
@@ -723,19 +743,28 @@ impl Wgpu {
         }
         self.recycler.retire(ubuf);
         pend.n += 1;
-        if pend.n >= self.batch {
+        if pend.n >= self.batch || pend.work >= self.submit_flops {
             let enc = pend.enc.take().unwrap();
             pend.n = 0;
+            pend.work = 0.0;
             drop(pend);
             self.queue.submit([enc.finish()]);
             self.recycler.recycle();
         }
     }
 
+    /// Count `flops` of work toward the current submission; the next
+    /// dispatch submits once it reaches `submit_flops`. Called by the heavy
+    /// ops (GEMMs, attention, VSA, convs) before they dispatch.
+    fn work(&self, flops: f64) {
+        self.pending.lock().unwrap().work += flops;
+    }
+
     pub(crate) fn flush(&self) {
         let mut pend = self.pending.lock().unwrap();
         let mut enc = pend.enc.take();
         pend.n = 0;
+        pend.work = 0.0;
         drop(pend);
         // Profiling: resolve this batch's timestamps and fold them into the totals.
         let mut readback = None;
@@ -1226,6 +1255,7 @@ impl Backend for Wgpu {
         y: &GBuf,
         y_row: usize,
     ) {
+        self.work(2.0 * rows as f64 * w.rows as f64 * w.cols as f64);
         // FP8 W8A8: the input rows as E4M3 at their own scales, first.
         let xq;
         let (x, x_row) = if matches!(&w.quant, Some((Quant::F8, ..))) {
@@ -1443,6 +1473,7 @@ impl Backend for Wgpu {
         half: bool,
         out: &GBuf,
     ) {
+        self.work(4.0 * (heads * sq * sk * d) as f64);
         if !self.kv_flash_ok(d) {
             assert!(
                 stride == sk && !half,
@@ -1492,6 +1523,7 @@ impl Backend for Wgpu {
         d: usize,
         out: &GBuf,
     ) {
+        self.work(4.0 * (heads * sq * sk * d) as f64);
         assert!(d <= 128, "attention kernel supports head_dim <= 128");
         if self.flash_ok && d % 16 == 0 {
             self.flash(
@@ -1563,6 +1595,8 @@ impl Backend for Wgpu {
     }
 
     fn vsa_attention(&self, q: &GBuf, k: &GBuf, v: &GBuf, gate: &GBuf, s: &GVsa, out: &GBuf) {
+        // Fine stage: each query tile against topk tiles of 64 keys.
+        self.work(4.0 * (s.heads * s.seq * s.topk * 64 * s.d) as f64);
         assert!(
             self.flash_ok && s.d % 16 == 0 && s.d <= 128,
             "VSA needs the flash kernel (head_dim multiple of 16, <= 128)"
@@ -1744,6 +1778,8 @@ impl Backend for Wgpu {
         ep: ConvEpilogue<'_, GBuf>,
         out: &GBuf,
     ) {
+        let (oh, ow) = s.out_hw();
+        self.work(2.0 * (s.frames * oh * ow * s.cout * s.k_len()) as f64);
         assert_eq!((w.rows, w.cols), (s.cout, s.k_len()), "conv weight shape");
         assert!(w.quant.is_none(), "conv weights are not quantized");
         let f16 = w.f16;
