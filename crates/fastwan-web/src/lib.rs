@@ -70,6 +70,11 @@ mod web {
         n: usize,
     }
 
+    /// FFN rows per chunk on desktop: one 832×480×81 FFN GEMM (32,760 rows)
+    /// is ~0.9 TFLOP, about a second on a GPU that runs it at 0.9 TFLOP/s,
+    /// close to an OS GPU watchdog as one dispatch; 8192 rows is ~0.23 TFLOP.
+    const DESKTOP_FFN_CHUNK: usize = 8192;
+
     #[wasm_bindgen]
     pub struct Engine {
         inner: Rc<Inner>,
@@ -797,11 +802,11 @@ mod web {
                 be.limits_text()
             )));
         }
-        let ffn_chunk = if inner.mobile {
-            p.ffn_chunk.min(1024)
+        let ffn_chunk = p.ffn_chunk.min(if inner.mobile {
+            1024
         } else {
-            p.ffn_chunk
-        };
+            DESKTOP_FFN_CHUNK
+        });
         inner.stop.set(false);
         let prompt = dit.prepare_prompt(be, &e);
         let mut roll = CausalRollout::new(be, dit, ccfg, (lh, lw), ffn_chunk, seed).map_err(err)?;
@@ -924,12 +929,13 @@ mod web {
             .map(|&ts| dit.step_mods(be, ts as f32))
             .collect();
         // On phones the FFN hidden state runs in chunks of 1024 tokens (36 MiB
-        // at f32) instead of all at once (384 MiB at 480×272×81).
-        let ffn_chunk = if inner.mobile {
-            p.ffn_chunk.min(1024)
+        // at f32) instead of all at once (384 MiB at 480×272×81); on desktop in
+        // chunks of DESKTOP_FFN_CHUNK.
+        let ffn_chunk = p.ffn_chunk.min(if inner.mobile {
+            1024
         } else {
-            p.ffn_chunk
-        };
+            DESKTOP_FFN_CHUNK
+        });
         let ws = dit.workspace(be, g.latent(), ffn_chunk, inner.attention.get());
         let fence = be.alloc(1);
         be.try_download_async(&fence).await.map_err(err)?;

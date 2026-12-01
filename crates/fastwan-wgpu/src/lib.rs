@@ -40,6 +40,7 @@ const ELEM: &str = include_str!("shaders/elementwise.wgsl");
 const MEMORY: &str = include_str!("shaders/memory.wgsl");
 const PACK: &str = include_str!("shaders/pack.wgsl");
 const UNPACK: &str = include_str!("shaders/unpack.wgsl");
+const FQ8: &str = include_str!("shaders/fq8.wgsl");
 const KV: &str = include_str!("shaders/kv.wgsl");
 const FLASH: &str = include_str!("shaders/flash.wgsl");
 const FLASH3: &str = include_str!("shaders/flash3.wgsl");
@@ -53,6 +54,10 @@ const FLASH_SHARED: u32 = 2048 * 4 + 4160 * 4 + 5 * 64 * 4;
 
 /// Submit after this many recorded dispatches.
 const BATCH: usize = 64;
+/// Work per submission at most (see [`WgpuOptions::submit_flops`]): 0.25
+/// TFLOP is ~0.3 s on a GPU that runs these kernels at 0.9 TFLOP/s and
+/// ~25 ms on an RTX 4090, under any OS's GPU watchdog either way.
+pub const SUBMIT_FLOPS: f64 = 2.5e11;
 /// Max workgroups per dispatch dimension (WebGPU default limit).
 const MAX_DIM: u32 = 65535;
 
@@ -246,6 +251,10 @@ pub struct WgpuOptions {
     /// fewer per submission, so no one command buffer runs long enough for
     /// the OS's GPU watchdog.
     pub submit_every: Option<usize>,
+    /// Also submit once the recorded work reaches this many FLOPs (`None` =
+    /// [`SUBMIT_FLOPS`]): on a slow GPU one 832×480 FFN GEMM is ~1 s, so 64
+    /// dispatches could run far past the watchdog (`FASTWAN_WGPU_SUBMIT_GFLOP`).
+    pub submit_flops: Option<f64>,
 }
 
 impl WgpuOptions {
@@ -257,6 +266,10 @@ impl WgpuOptions {
             linear: num("FASTWAN_WGPU_LINEAR"),
             flash: num("FASTWAN_WGPU_FLASH"),
             submit_every: None,
+            submit_flops: std::env::var("FASTWAN_WGPU_SUBMIT_GFLOP")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .map(|g| g * 1e9),
         }
     }
 }
@@ -278,11 +291,16 @@ enum Quant {
     Q8,
     /// [`fastwan_core::quant::Q4`]: 8 codes per word.
     Q4,
+    /// [`fastwan_core::quant::F8`]: E4M3 codes 4 per word, one scale per
+    /// row; the input rows go through `fq8.wgsl` first (W8A8).
+    F8,
 }
 
 struct Pending {
     enc: Option<wgpu::CommandEncoder>,
     n: usize,
+    /// Estimated FLOPs recorded since the last submission ([`Wgpu::work`]).
+    work: f64,
 }
 
 pub struct Wgpu {
@@ -306,6 +324,7 @@ pub struct Wgpu {
     linear_variant: u32,
     /// Dispatches per submission.
     batch: usize,
+    submit_flops: f64,
     /// f16 math kernels (adapter has `shader-f16` and f16 mode is on).
     f16: bool,
     /// f16 GEMMs too (f16 mode is not attention-only).
@@ -447,13 +466,18 @@ impl Wgpu {
             flash_variant,
             linear_variant,
             batch: opts.submit_every.unwrap_or(BATCH).max(1),
+            submit_flops: opts.submit_flops.unwrap_or(SUBMIT_FLOPS),
             f16,
             f16_linear: f16 && !opts.f16_attn_only,
             pipelines: Mutex::new(HashMap::new()),
             names: Mutex::new(HashMap::new()),
             tag: Mutex::new(None),
             prof,
-            pending: Mutex::new(Pending { enc: None, n: 0 }),
+            pending: Mutex::new(Pending {
+                enc: None,
+                n: 0,
+                work: 0.0,
+            }),
             fault,
             keepalive: std::sync::atomic::AtomicBool::new(true),
             dummy,
@@ -595,6 +619,24 @@ impl Wgpu {
             )
     }
 
+    /// FP8: E4M3 codes packed 4 per word, decoded and scaled per row
+    /// (`p._p` = the row length, so `i / p._p` is the row).
+    fn f8_src(src: &str) -> String {
+        src.replace("{W_TYPE}", "u32")
+            .replace(
+                "fn load_w(",
+                "@group(0) @binding(5) var<storage, read> wscale: array<f32>;\n\
+                 fn e4m3_dec(b: u32) -> f32 {\n\
+                 let e = (b >> 3u) & 15u; let m = f32(b & 7u);\n\
+                 var v = m / 512.0; if (e != 0u) { v = (8.0 + m) * exp2(f32(i32(e) - 10)); }\n\
+                 return select(v, -v, (b & 128u) != 0u);\n}\nfn load_w(",
+            )
+            .replace(
+                "{W_LOAD}",
+                "return e4m3_dec((w[i >> 2u] >> ((i & 3u) * 8u)) & 255u) * wscale[i / p._p];",
+            )
+    }
+
     /// The 4-bit twin: 8 codes per word, `(q − zero) · scale` per group with
     /// (scale, zero) pairs at binding 5 — `fw_dequant_q4` on CUDA.
     fn q4_src(src: &str) -> String {
@@ -701,19 +743,28 @@ impl Wgpu {
         }
         self.recycler.retire(ubuf);
         pend.n += 1;
-        if pend.n >= self.batch {
+        if pend.n >= self.batch || pend.work >= self.submit_flops {
             let enc = pend.enc.take().unwrap();
             pend.n = 0;
+            pend.work = 0.0;
             drop(pend);
             self.queue.submit([enc.finish()]);
             self.recycler.recycle();
         }
     }
 
+    /// Count `flops` of work toward the current submission; the next
+    /// dispatch submits once it reaches `submit_flops`. Called by the heavy
+    /// ops (GEMMs, attention, VSA, convs) before they dispatch.
+    fn work(&self, flops: f64) {
+        self.pending.lock().unwrap().work += flops;
+    }
+
     pub(crate) fn flush(&self) {
         let mut pend = self.pending.lock().unwrap();
         let mut enc = pend.enc.take();
         pend.n = 0;
+        pend.work = 0.0;
         drop(pend);
         // Profiling: resolve this batch's timestamps and fold them into the totals.
         let mut readback = None;
@@ -1146,6 +1197,22 @@ impl Backend for Wgpu {
         }
     }
 
+    fn weight_fp8(&self, q: &fastwan_core::quant::F8) -> GWeight {
+        let mut bytes = q.q.clone();
+        bytes.resize(bytes.len().div_ceil(4) * 4, 0);
+        let words: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        GWeight {
+            buf: self.upload_u32(&words),
+            rows: q.rows,
+            cols: q.cols,
+            f16: false,
+            quant: Some((Quant::F8, self.upload(&q.scales), q.cols)),
+        }
+    }
+
     fn weight_q4(&self, q: &fastwan_core::quant::Q4) -> GWeight {
         let mut bytes = q.packed();
         bytes.resize(bytes.len().div_ceil(4) * 4, 0);
@@ -1188,6 +1255,22 @@ impl Backend for Wgpu {
         y: &GBuf,
         y_row: usize,
     ) {
+        self.work(2.0 * rows as f64 * w.rows as f64 * w.cols as f64);
+        // FP8 W8A8: the input rows as E4M3 at their own scales, first.
+        let xq;
+        let (x, x_row) = if matches!(&w.quant, Some((Quant::F8, ..))) {
+            xq = self.alloc(rows * w.cols);
+            let pipe = self.pipeline("fq8", || FQ8.to_string());
+            self.dispatch(
+                &pipe,
+                &[rows as u32, w.cols as u32, x_row as u32, 0],
+                &[&xq, x],
+                Self::grid(rows),
+            );
+            (&xq, 0)
+        } else {
+            (x, x_row)
+        };
         let f16 = w.f16;
         if self.prof.is_some() {
             *self.tag.lock().unwrap() = Some(format!(
@@ -1225,6 +1308,7 @@ impl Backend for Wgpu {
             match kind {
                 Quant::Q8 => self.pipeline(&format!("{name}_q8"), || Self::q8_src(src)),
                 Quant::Q4 => self.pipeline(&format!("{name}_q4"), || Self::q4_src(src)),
+                Quant::F8 => self.pipeline(&format!("{name}_f8"), || Self::f8_src(src)),
             }
         } else if half && variant == 4 {
             self.pipeline("linear4h", || LINEAR4H.to_string())
@@ -1389,6 +1473,7 @@ impl Backend for Wgpu {
         half: bool,
         out: &GBuf,
     ) {
+        self.work(4.0 * (heads * sq * sk * d) as f64);
         if !self.kv_flash_ok(d) {
             assert!(
                 stride == sk && !half,
@@ -1438,6 +1523,7 @@ impl Backend for Wgpu {
         d: usize,
         out: &GBuf,
     ) {
+        self.work(4.0 * (heads * sq * sk * d) as f64);
         assert!(d <= 128, "attention kernel supports head_dim <= 128");
         if self.flash_ok && d % 16 == 0 {
             self.flash(
@@ -1509,6 +1595,8 @@ impl Backend for Wgpu {
     }
 
     fn vsa_attention(&self, q: &GBuf, k: &GBuf, v: &GBuf, gate: &GBuf, s: &GVsa, out: &GBuf) {
+        // Fine stage: each query tile against topk tiles of 64 keys.
+        self.work(4.0 * (s.heads * s.seq * s.topk * 64 * s.d) as f64);
         assert!(
             self.flash_ok && s.d % 16 == 0 && s.d <= 128,
             "VSA needs the flash kernel (head_dim multiple of 16, <= 128)"
@@ -1690,6 +1778,8 @@ impl Backend for Wgpu {
         ep: ConvEpilogue<'_, GBuf>,
         out: &GBuf,
     ) {
+        let (oh, ow) = s.out_hw();
+        self.work(2.0 * (s.frames * oh * ow * s.cout * s.k_len()) as f64);
         assert_eq!((w.rows, w.cols), (s.cout, s.k_len()), "conv weight shape");
         assert!(w.quant.is_none(), "conv weights are not quantized");
         let f16 = w.f16;
@@ -1781,6 +1871,12 @@ impl Backend for Wgpu {
             &[out, src],
             Self::grid(n.div_ceil(256)),
         );
+    }
+
+    fn add_act(&self, y: &GBuf, y_off: usize, d: &GBuf, d_off: usize, n: usize, act: Act) {
+        let gelu = matches!(act, Act::GeluTanh) as u32;
+        let extra = [0, gelu, 0, y_off as u32, d_off as u32, 0, 0, 0];
+        self.elementwise(5, y, Some(d), None, n, extra, [0.0, 0.0]);
     }
 
     fn tanh_clamp(&self, x: &GBuf, n: usize, s: f32) {
