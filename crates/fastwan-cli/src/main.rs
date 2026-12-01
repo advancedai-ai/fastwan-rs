@@ -25,6 +25,7 @@ mod upscale;
 #[derive(Parser)]
 #[command(
     name = "fastwan",
+    version,
     about = "FastWan text-to-video on CPU, WebGPU or CUDA"
 )]
 struct Cli {
