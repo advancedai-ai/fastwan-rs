@@ -6,9 +6,10 @@
 #   service:  docker run --gpus all -p 7860:7860 IMAGE serve --model-dir … --addr 0.0.0.0:7860
 #   CLI:      docker run --gpus all IMAGE generate …   (or check --backend cuda)
 #
-# There is NO `worker` subcommand in this CLI (plan / check / bench / serve /
-# quantize / encode / generate only), so unlike h3-rs there is no RunPod
-# serverless worker entry here — CLI generate in a pod is the test route.
+#   RunPod serverless:  IMAGE worker   (see crates/fastwan-cli/src/worker.rs)
+# The `worker` subcommand mirrors h3-rs's RunPod worker: it speaks the
+# webhook protocol directly, runs `fastwan <args>` per job and PUTs the
+# named outputs. `worker --test-input job.json` runs one job without RunPod.
 # fastwan-cuda uses cudarc 0.19.10 with the cuda-12080 feature, so the CUDA
 # 12.8 libraries below (cuBLAS / cuBLASLt / NVRTC) are the ones it loads.
 
