@@ -3,10 +3,9 @@
 # GPU must fail), then push it to ghcr.io/<owner>/<repo>:
 #   sha-<commit>, <branch>, and latest on the default branch, <tag> on v* tags.
 #
-# Mirrors h3-rs's container workflow, adapted: fastwan has no `worker`
-# subcommand (plan / check / bench / serve / quantize / encode / generate
-# only), so there is no RunPod worker test and no serve smoke test here —
-# CLI generate in a pod is the test route. The default branch of this repo
+# Mirrors h3-rs's container workflow, adapted: the RunPod worker is
+# smoke-tested with `worker --test-input` on one local job (below); there is
+# no serve smoke test here — CLI generate in a pod is the test route. The default branch of this repo
 # is claude/amazing-goldberg-k1pfhn (not main); the push trigger below
 # covers it, and `latest` is tagged only on the default branch.
 name: container
@@ -67,6 +66,16 @@ jobs:
           docker run --rm fastwan:ci plan --vram-gib 24 --backend cpu
           # an explicit backend never falls back: cuda without a GPU must fail
           if docker run --rm fastwan:ci check --backend cuda; then echo "--backend cuda ran without a GPU"; exit 1; fi
+          # the RunPod worker on one local job (CPU check, no weights)
+          echo '{"input": {"args": ["check", "--backend", "cpu"]}}' > job.json
+          docker run --rm -v "$PWD/job.json:/job.json:ro" fastwan:ci worker --test-input /job.json > result.json
+          python3 - <<'PY'
+          import json
+          r = json.load(open("result.json"))
+          assert "error" not in r, r
+          assert r["output"]["exit_code"] == 0, r
+          print("worker ok:", r["output"]["seconds"])
+          PY
 
       - name: Log in to ghcr.io
         uses: docker/login-action@v3
