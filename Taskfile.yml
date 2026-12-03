@@ -10,6 +10,8 @@
 #   task clip PROMPT="a crowded night market in the rain" SEED=3 BACKEND=wgpu
 #   task clip:preview
 #   task clip:causal MEMORY=memrope TRANSFORMER=path/to/self-forcing.safetensors
+#     (causal needs a converted causal checkpoint as TRANSFORMER; the dense
+#     FastVideo transformer degenerates to noise/black — see README "Causal (long) videos")
 #   task generate EMBEDS=gallery/01-a-fox.safetensors UPSCALE=realesr.safetensors UPSCALE_X=2
 # Cargo filters and build flags use -- : `task test -- hf_parity`, `task build -- -j 8`.
 
@@ -248,7 +250,7 @@ tasks:
       - bash scripts/clip/generate.sh
 
   clip:causal:
-    desc: Causal rollout. MEMORY=window or memrope; TRANSFORMER is the checkpoint
+    desc: Causal rollout. MEMORY=window or memrope; TRANSFORMER must be a converted causal checkpoint (Self-Forcing / History-Forcing via scripts/convert_self_forcing.py) — the dense FastVideo transformer degenerates to noise/black
     deps: [build]
     vars:
       CAUSAL: "1"
