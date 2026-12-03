@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 mod gallery;
 mod serve;
 mod upscale;
+mod worker;
 
 #[derive(Parser)]
 #[command(
@@ -273,6 +274,16 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = CausalMemory::Window)]
         memory: CausalMemory,
     },
+    /// RunPod serverless worker: take jobs (`{"args": [...], "uploads": {...}}`),
+    /// run `fastwan <args>` for each, PUT the named outputs, post the result.
+    Worker {
+        /// Run this one job (a JSON file: the job's input) without RunPod.
+        #[arg(long)]
+        test_input: Option<PathBuf>,
+        /// Where each job gets its own working directory.
+        #[arg(long, default_value = "/tmp/fastwan-jobs")]
+        work_dir: PathBuf,
+    }
 }
 
 /// `generate --causal --memory`.
@@ -590,6 +601,10 @@ fn main() -> Result<()> {
                 upscale.as_deref().map(|p| (p, upscale_x as usize))
             )?)
         }
+        Cmd::Worker {
+            test_input,
+            work_dir,
+        } => worker::run(test_input, work_dir)?,
     }
     Ok(())
 }
