@@ -250,3 +250,4 @@ yarn-error.log*
 .parcel-cache/
 .eslintcache
 *.tsbuildinfo
+/node_modules

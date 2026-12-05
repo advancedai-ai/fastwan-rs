@@ -36,6 +36,21 @@ gives a different sample per seed rather than a worse one; peak VRAM 3.4 GB
 `--backend auto` picks CUDA when it is built in and a device answers, and
 WebGPU otherwise.
 
+## Install
+
+Prebuilt Linux x86_64 binaries are attached to every [GitHub release](https://github.com/zaitrarrio/fastwan-rs/releases),
+with release notes and a `.sha256` per file. Pick the CUDA generation your driver supports
+(12.8 needs R570+); the CUDA libraries are loaded at run time, and the WebGPU and CPU backends
+are in the same binary.
+
+```bash
+tar -xzf fastwan-<version>-x86_64-linux-cuda12.tar.gz
+./fastwan-<version>-x86_64-linux-cuda12/fastwan --version
+```
+
+Versions come from Conventional Commit PR titles (`feat:`, `fix:`, `perf:`, `!` for breaking) through
+semantic-release; `docs/` and `chore:` changes release nothing.
+
 ## Use
 
 ```bash

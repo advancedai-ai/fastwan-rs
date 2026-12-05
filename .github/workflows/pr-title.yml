@@ -1,0 +1,25 @@
+# The release is computed from commit messages, and these repositories
+# squash-merge: the squashed commit's subject is the PR title. A title that is
+# not a Conventional Commit would merge silently and never reach a release.
+name: pr-title
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  title:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: the title is a Conventional Commit
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          re='^(feat|fix|perf|revert|docs|test|build|ci|chore|refactor|style)(\([a-z0-9._/-]+\))?!?: .+'
+          if [[ ! "$TITLE" =~ $re ]]; then
+            echo "::error title=PR title::\"$TITLE\" is not a Conventional Commit: type(scope)!: summary, type one of feat fix perf revert docs test build ci chore refactor style. feat bumps the minor version, fix / perf / revert the patch, ! or a BREAKING CHANGE footer the minor (major once 1.0), the rest release nothing."
+            exit 1
+          fi

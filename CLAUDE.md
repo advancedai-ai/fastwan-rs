@@ -312,3 +312,19 @@ State and invariants only; the reasoning is in `docs/design.md`.
 - Tests: `cargo test --workspace` (needs a Vulkan driver for the WebGPU suite:
   `mesa-vulkan-drivers`); NVRTC kernel compile needs libnvrtc on
   `LD_LIBRARY_PATH` (`pip install nvidia-cuda-nvrtc-cu12`).
+- Releases: semantic-release (`.releaserc.json`, tooling pinned in
+  `package.json`) runs on every push to `main` (`release.yml`). Conventional
+  Commits decide the version (`feat` minor, `fix` / `perf` / `revert` patch,
+  `!` or a `BREAKING CHANGE:` footer minor while the major is 0, everything
+  else releases nothing); the repo squash-merges, so the **PR title** is the
+  commit and the `pr-title` check enforces the form. It tags `vX.Y.Z` and
+  writes the notes into a draft GitHub release; the binaries are then built
+  from the tag with the version stamped into the checkout
+  (`scripts/release/stamp-version.sh`: Cargo.toml / Cargo.lock in git stay at
+  0.1.0, nothing is pushed back to `main`, `fastwan --version` is the tag)
+  and attached, and the draft is published only when every asset is there.
+  Assets: `fastwan-<version>-x86_64-linux-cuda12.tar.gz` (`--features cuda`) and `…-cuda13.tar.gz` (`--features cuda-13`), both with the WebGPU and CPU backends, each with a `.sha256`. The browser build (`fastwan-web`) and the Pages site are not part of it. A failed build job is
+  re-run from the Actions tab; a new push would release the next version and
+  strand the draft. A repo with no `vX.Y.Z` tag makes the workflow stop
+  rather than release 1.0.0: tag the current version once. Untested until
+  the first release runs; the first one is the test.

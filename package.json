@@ -1,0 +1,10 @@
+{
+  "name": "fastwan-rs-release",
+  "private": true,
+  "description": "Release tooling only (semantic-release). The crates are built by cargo and never published to npm.",
+  "devDependencies": {
+    "@semantic-release/exec": "7.1.0",
+    "conventional-changelog-conventionalcommits": "9.3.1",
+    "semantic-release": "24.2.9"
+  }
+}
