@@ -48,8 +48,10 @@ pub struct Plan {
 }
 
 /// Activation bytes of the DiT at `ffn_chunk`, excluding weights and the
-/// cross-attention cache.
-fn dit_acts(cfg: &WanConfig, s: u64, latent: u64, chunk: u64, a: u64) -> u64 {
+/// cross-attention cache. Shared with the tiny profile (`tiny::budget`),
+/// which needs the same numbers at exact Q4 weight bytes instead of the
+/// uniform `weight_bytes` [`plan`] uses.
+pub(crate) fn dit_activation_bytes(cfg: &WanConfig, s: u64, latent: u64, chunk: u64, a: u64) -> u64 {
     let d = cfg.dim() as u64;
     let elems = s * d // residual stream h
         + s * d // normed
@@ -64,13 +66,43 @@ fn dit_acts(cfg: &WanConfig, s: u64, latent: u64, chunk: u64, a: u64) -> u64 {
     elems * a + rope
 }
 
+/// Peak TAEHV activation bytes decoding `c` latent frames at once
+/// (MemBlock x/past/two temporaries/output; see [`plan`]).
+pub(crate) fn decode_peak_bytes(tae: &TaeConfig, g: &Geometry, c: u64, a: u64) -> u64 {
+    let (_, lh, lw) = g.latent();
+    let px = (lh * lw) as u64;
+    let nf = tae.widths.map(|w| w as u64);
+    let s0 = c * nf[0] * px;
+    let s1 = c * tae.tgrow[0] as u64 * nf[1] * 4 * px;
+    let s2 = c * (tae.tgrow[0] * tae.tgrow[1]) as u64 * nf[2] * 16 * px;
+    let out = c * tae.t_upscale() as u64 * nf[3] * 64 * px;
+    (5 * s0).max(5 * s1).max(5 * s2).max(s2 + 2 * out) * a
+}
+
+/// Largest single TAEHV buffer decoding `c` latent frames at once.
+pub(crate) fn decode_buffer_bytes(tae: &TaeConfig, g: &Geometry, c: u64, a: u64) -> u64 {
+    let (_, lh, lw) = g.latent();
+    let px = (lh * lw) as u64;
+    let nf = tae.widths.map(|w| w as u64);
+    let s0 = c * nf[0] * px;
+    let s1 = c * tae.tgrow[0] as u64 * nf[1] * 4 * px;
+    let s2 = c * (tae.tgrow[0] * tae.tgrow[1]) as u64 * nf[2] * 16 * px;
+    let out = c * tae.t_upscale() as u64 * nf[3] * 64 * px;
+    s0.max(s1).max(s2).max(out) * a
+}
+
+/// Cross-attention K/V bytes, held for every layer at once.
+pub(crate) fn cross_kv_bytes(cfg: &WanConfig, a: u64) -> u64 {
+    cfg.layers as u64 * 2 * cfg.text_len as u64 * cfg.dim() as u64 * a
+}
+
 pub fn plan(cfg: &WanConfig, tae: &TaeConfig, g: &Geometry, dev: &Device) -> Plan {
     let s = g.tokens(cfg) as u64;
     let latent = g.latent_len(cfg) as u64;
     let a = dev.act_bytes;
     let d = cfg.dim() as u64;
     let weights = cfg.params() as u64 * dev.weight_bytes;
-    let cross_kv = cfg.layers as u64 * 2 * cfg.text_len as u64 * d * a;
+    let cross_kv = cross_kv_bytes(cfg, a);
     let mut notes = Vec::new();
 
     // Largest FFN chunk (multiple of 256 tokens, or all of S) that fits both
@@ -79,12 +111,12 @@ pub fn plan(cfg: &WanConfig, tae: &TaeConfig, g: &Geometry, dev: &Device) -> Pla
     let mut chunk = s;
     let fits_chunk = |c: u64| {
         c * cfg.ffn_dim as u64 * a <= dev.max_binding_bytes
-            && fixed + dit_acts(cfg, s, latent, c, a) <= dev.budget_bytes
+            && fixed + dit_activation_bytes(cfg, s, latent, c, a) <= dev.budget_bytes
     };
     while chunk > 256 && !fits_chunk(chunk) {
         chunk = (chunk / 2).div_ceil(256) * 256;
     }
-    let dit_activations = dit_acts(cfg, s, latent, chunk, a);
+    let dit_activations = dit_activation_bytes(cfg, s, latent, chunk, a);
     if chunk < s {
         notes.push(format!(
             "FFN runs in {} chunks of {chunk} tokens",
@@ -96,29 +128,11 @@ pub fn plan(cfg: &WanConfig, tae: &TaeConfig, g: &Geometry, dev: &Device) -> Pla
     // `n_f[3]` channels; a MemBlock holds x, past, two temporaries and the
     // output. Choose the largest latent chunk that fits next to the weights
     // (the DiT activations are freed before decoding).
-    let (t, lh, lw) = g.latent();
-    let px = (lh * lw) as u64;
-    let nf = tae.widths.map(|w| w as u64);
-    let per_latent_peak = |c: u64| {
-        // Elements per stage for `c` latent frames: stage 0 at latent
-        // resolution, then ×2 spatial per stage, ×tgrow frames per stage.
-        let s0 = c * nf[0] * px;
-        let s1 = c * tae.tgrow[0] as u64 * nf[1] * 4 * px;
-        let s2 = c * (tae.tgrow[0] * tae.tgrow[1]) as u64 * nf[2] * 16 * px;
-        let out = c * tae.t_upscale() as u64 * nf[3] * 64 * px;
-        // A MemBlock holds x, past, two temporaries and its output; the last
-        // conv pair holds its input, the 64-channel map and the RGB output.
-        (5 * s0).max(5 * s1).max(5 * s2).max(s2 + 2 * out) * a
-    };
+    let (t, _, _) = g.latent();
+    let per_latent_peak = |c: u64| decode_peak_bytes(tae, g, c, a);
     // The largest single decoder buffer for `c` latent frames (the
     // 64-channel map of the last stage at full resolution, at real sizes).
-    let decode_buffer = |c: u64| {
-        let s0 = c * nf[0] * px;
-        let s1 = c * tae.tgrow[0] as u64 * nf[1] * 4 * px;
-        let s2 = c * (tae.tgrow[0] * tae.tgrow[1]) as u64 * nf[2] * 16 * px;
-        let out = c * tae.t_upscale() as u64 * nf[3] * 64 * px;
-        s0.max(s1).max(s2).max(out) * a
-    };
+    let decode_buffer = |c: u64| decode_buffer_bytes(tae, g, c, a);
     let mut tae_chunk = (t as u64).min(4);
     while tae_chunk > 1
         && (weights + per_latent_peak(tae_chunk) > dev.budget_bytes

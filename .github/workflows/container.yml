@@ -64,6 +64,10 @@ jobs:
           docker run --rm fastwan:ci check --backend cpu
           # a memory plan on the CPU backend
           docker run --rm fastwan:ci plan --vram-gib 24 --backend cpu
+          # the tiny profile's exact Q4 budget, and its packaging check's help
+          docker run --rm fastwan:ci plan --profile tiny --vram-gib 2
+          docker run --rm fastwan:ci tiny-check --help
+          docker run --rm fastwan:ci decode-latents --help
           # an explicit backend never falls back: cuda without a GPU must fail
           if docker run --rm fastwan:ci check --backend cuda; then echo "--backend cuda ran without a GPU"; exit 1; fi
           # the RunPod worker on one local job (CPU check, no weights)

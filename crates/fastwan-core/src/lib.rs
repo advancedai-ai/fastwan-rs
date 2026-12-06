@@ -8,12 +8,14 @@ pub mod backend;
 pub mod config;
 pub mod export;
 pub mod geometry;
+pub mod latent;
 pub mod plan;
 pub mod quant;
 pub mod rng;
 pub mod rope;
 pub mod schedule;
 pub mod timestep;
+pub mod tiny;
 pub mod vsa;
 pub mod weights;
 

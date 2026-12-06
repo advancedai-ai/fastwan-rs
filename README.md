@@ -47,7 +47,11 @@ cargo build --release --features cuda      # + CUDA (no CUDA toolkit needed to b
 ./target/release/fastwan check             # every kernel vs the CPU reference, on your GPU
 ./target/release/fastwan plan --vram-gib 12 --backend wgpu
 ./target/release/fastwan bench --layers 4  # synthetic weights, real 480p geometry
+./target/release/fastwan plan --profile tiny --vram-gib 2  # the stripped 2 GiB profile
 ```
+
+The tiny profile — Q4 HQQ, dense only, precomputed embeddings, 480×272×33,
+server denoises / browser decodes — is documented in [`docs/tiny.md`](docs/tiny.md).
 
 ### Tasks
 

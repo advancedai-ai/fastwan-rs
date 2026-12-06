@@ -7,6 +7,8 @@
 //! eng.finishDit(headBytes);                      // the tensors outside the blocks
 //! eng.loadTae(taeBytes);
 //! await eng.generate(embedsBytes, 480, 272, 33, seed, ev => ...);
+//! // Decode-only (the tiny split): the server denoised, the browser decodes.
+//! await eng.decodeLatents(latentBytes, 480, 272, 33, ev => ...);
 //! ```
 //!
 //! The page fetches each block as one HTTP range of a block-ordered
@@ -446,6 +448,60 @@ mod web {
                 )
                 .await;
                 // Free the buffers kept for reuse: the next run may use other sizes.
+                inner.be.trim_pool();
+                r.map(|()| JsValue::UNDEFINED)
+            })
+        }
+
+        /// Decode-only (the tiny split): decode a latent file — the bytes
+        /// the tiny server's `GET /api/jobs/<id>/latents` returns
+        /// (`fastwan_core::latent`: one `latents` tensor `[16, T, H, W]`
+        /// f32 + shape metadata) — with the already-loaded TAEHV. No DiT
+        /// is touched, so the engine needs no transformer at all; no UMT5
+        /// either. `width` / `height` / `frames` must match the file's
+        /// metadata. Events are the same `frames` events `generate` emits.
+        #[wasm_bindgen(js_name = decodeLatents)]
+        pub fn decode_latents(
+            &self,
+            latents: Vec<u8>,
+            width: usize,
+            height: usize,
+            frames: usize,
+            on_event: Function,
+        ) -> js_sys::Promise {
+            let inner = self.inner.clone();
+            wasm_bindgen_futures::future_to_promise(async move {
+                let r = async {
+                    let file = fastwan_core::latent::from_bytes(&latents).map_err(err)?;
+                    let g = Geometry {
+                        width,
+                        height,
+                        frames,
+                    };
+                    if file.geometry != g {
+                        return Err(err(format!(
+                            "latent file is {}×{}×{} (seed {}), asked to decode {}×{}×{}",
+                            file.geometry.width,
+                            file.geometry.height,
+                            file.geometry.frames,
+                            file.seed,
+                            width,
+                            height,
+                            frames
+                        )));
+                    }
+                    let tae = inner.tae.borrow();
+                    let tae = tae
+                        .as_ref()
+                        .ok_or_else(|| err("the decoder is not loaded (loadTae first)"))?;
+                    let chunk = if inner.mobile || g.width * g.height > 480 * 272 {
+                        1
+                    } else {
+                        2
+                    };
+                    decode_stream(&inner.be, tae, file.latent, g, chunk, &on_event).await
+                }
+                .await;
                 inner.be.trim_pool();
                 r.map(|()| JsValue::UNDEFINED)
             })
@@ -959,10 +1015,8 @@ mod web {
         let latent = be.try_download_async(&x).await.map_err(err)?;
         drop((ws, prompt, mods, v, noise));
 
-        // TAEHV, chunk by chunk.
-        let (lt, lh, lw) = g.latent();
-        let c = tae.cfg.latent_channels;
-        let plane = lh * lw;
+        // TAEHV, chunk by chunk (shared with `decode_latents`: one decode
+        // path, so the split and monolithic runs cannot drift apart).
         // The plan's chunk respects the binding cap. 2 is faster, but above
         // 480×272 one latent frame at a time halves the decoder's peak memory
         // (818 → 409 MiB for its largest buffer at 832×480): browsers run on
@@ -972,6 +1026,28 @@ mod web {
         } else {
             p.tae_chunk.clamp(1, 2)
         };
+        decode_stream(be, tae, latent, g, chunk, on).await
+    }
+
+    /// Stream a host latent through the TAEHV decoder, emitting the same
+    /// `frames` events `generate` emits (`{type, first, count, width,
+    /// height, rgba}`). The latent is `[C, T, H, W]` f32; `chunk` is latent
+    /// frames per decode chunk (1 at 480p: ~271 MiB f32 peak at 480×272,
+    /// ~829 MiB at 832×480 — chunking is what keeps decode-only under 1 GiB).
+    async fn decode_stream(
+        be: &Wgpu,
+        tae: &TaeHv<Wgpu>,
+        latent: Vec<f32>,
+        g: Geometry,
+        chunk: usize,
+        on: &Function,
+    ) -> Result<(), JsValue> {
+        let emit = |o: Object| {
+            let _ = on.call1(&JsValue::NULL, &o);
+        };
+        let (lt, lh, lw) = g.latent();
+        let c = tae.cfg.latent_channels;
+        let plane = lh * lw;
         let decode_err = |e: String| err(format!("decode failed: {e} ({})", be.limits_text()));
         let mut st = tae.state();
         let gather = |f0: usize, nfr: usize| {
@@ -986,6 +1062,7 @@ mod web {
         // The device packs each chunk to 8-bit RGBA (`Chunk::pack`); the
         // next chunk is queued before this one's readback is awaited, so the
         // GPU never idles on the copy.
+        let chunk = chunk.max(1);
         let starts: Vec<usize> = (0..lt).step_by(chunk).collect();
         let mut launch = |f0: usize| {
             let nfr = chunk.min(lt - f0);
