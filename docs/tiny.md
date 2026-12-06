@@ -113,6 +113,113 @@ fastwan decode-latents --tae taew2_1.safetensors --latents clip.safetensors --ou
   CLI's default `tokenize()` still silently truncates).
 - **Local tiny = precomputed only.** No UMT5 is loaded, ever.
 
+### Prompt Studio: ad-hoc prompts
+
+The studio page (`fastwan serve`, same origin) takes free text in
+engine mode whenever the server has a text encoder — the default
+tiny serve (resident UMT5 behind the cache) and the synthetic model
+(whose "encodings" are random). The prompt box is editable and the
+example chips fill it in; gallery-only engines (`serve --gallery`,
+`task serve:gallery`) and the in-browser (WebGPU) mode keep it
+read-only on gallery prompts. The browser has no UMT5, so an ad-hoc
+prompt there is refused with a message pointing back to Local
+engine, not silently encoded or attempted in-browser.
+
+Validation mirrors the server's (`parse_request` /
+`CachedEncoder::encode`): empty and >2000 characters fail fast in
+the page with the server's own messages; >512 tokens can only be
+counted by the server's tokenizer, so that error arrives as a
+failed job ("This prompt is N tokens; UMT5 supports at most 512").
+The stages show encoding separately from denoising/decoding — while
+encoding, the cell says a first use can take ~60 s, because the job
+status does not yet say whether it is a cache hit — and the finished
+summary reports where the embeddings came from (`fresh` / `hit` /
+`gallery` / `synthetic`, from the job status).
+
+A fresh encode is saved automatically: to the on-disk gallery cache
+when the server runs with `--embed-cache <dir>` (`Gallery::add`,
+the same format `fastwan encode` writes), otherwise to the server's
+in-memory LRU (32 entries) — so the next run of that prompt is a
+cache hit. There is no separate "save" button, and
+`web/gallery-prompts.txt` is not touched: that file is the browser
+gallery's prompt list, and a line there without its embedding file
+would break the browser gallery.
+
+The studio plays decoded video (`POST /api/generate`); the latents
+endpoint (`POST /api/generate-latents`) is the API for decode-only
+clients (`fastwan decode-latents`, the browser's `decodeLatents`).
+Wiring the served studio to latents would need the wasm engine
+served with the page (`web/pkg/` is not built in this tree and
+`fastwan serve` serves no static files) plus a TAEHV-only load
+path — a separate change, not done here.
+
+The studio also has a **Warm encoder** button and an encoder-warm
+indicator (server mode only; hidden in browser mode, where there is
+no server encoder). The indicator is driven by `/api/info`'s
+`encoder_warm` — warm (green, "next prompt ~2 s"), cold (amber,
+"first prompt ~60 s"), warming in progress, offline when the server
+cannot be reached, and no row at all on gallery/synthetic engines.
+The button warms the prompt currently in the box if one is typed
+(the next generate is then a cache hit), otherwise the default
+prompt. Submitting an ad-hoc prompt while the indicator says cold
+shows a one-line note that the first encode can take ~60 s — it
+does not block the job.
+
+## Warming the text encoder
+
+"Warm" means the UMT5 weights are paged into memory and a first
+encode has run: a cold first encode takes ~60 s (mostly weight
+page-in), a warm one ~2 s, a cache hit ~0.0003 s. `GET /api/info`
+reports it as `encoder_warm` (boolean — `ready` only means the
+engine loaded, not that the encoder has encoded anything),
+`warmup_encode_s` (total seconds of the startup warm-up, once it
+has run), and `warmup_prompts` (its per-prompt results).
+
+Startup, `fastwan serve`:
+
+```bash
+fastwan serve --profile tiny --model-dir fastwan --warm-encoder
+fastwan serve --model-dir fastwan --warm-encoder \
+    --warm-prompt "a red fox in a meadow" --warm-prompt "a night market in the rain"
+fastwan serve --profile tiny --model-dir fastwan --no-warm-encoder   # skip the tiny default warm-up
+```
+
+Defaults: tiny warms the default prompt ("a red fox in a meadow")
+at startup; standard serve does not warm. `--warm-encoder` forces
+warming in both modes (bare flag = the default prompt);
+`--warm-prompt` (repeatable) pre-encodes those prompts instead —
+each lands in the embedding cache. `--no-warm-encoder` skips the
+startup warm-up. A warm-up prompt that fails validation (empty /
+overlong / >512 tokens) is skipped with a warning in the log; it
+never fails startup and never caches a bad prompt. On a
+gallery/synthetic engine the flag is a no-op with a log line
+("no resident text encoder") — the server still serves.
+
+On demand, `POST /api/warm` (same JSON/Origin CSRF guard as the
+other POST endpoints; no auth — local demo engine):
+
+```bash
+curl -X POST http://127.0.0.1:7860/api/warm -H 'Content-Type: application/json' -d '{}'
+# {"results":[{"prompt":"a red fox in a meadow","cache":"fresh","tokens":9,"encode_s":59.8}],"total_s":59.8,"already_warm":false}
+curl -X POST http://127.0.0.1:7860/api/warm -H 'Content-Type: application/json' -d '{"prompts":["a night market","a red fox in a meadow"]}'
+# {"results":[{"prompt":"a night market","cache":"fresh",...},{"prompt":"a red fox in a meadow","cache":"hit",...}],"total_s":2.1,"already_warm":false}
+```
+
+Body: `{}` (default prompt), `{"prompt": "..."}` or
+`{"prompts": [...]}`. Response: per-prompt `cache` (`fresh` /
+`hit`) + `tokens` + `encode_s` (a >512-token prompt comes back as
+`{"prompt": ..., "error": "This prompt is N tokens; UMT5 supports
+at most 512."}`), `total_s` wall time, and `already_warm` (true
+only when every prompt was a cache hit — warming an already-warm
+encoder is a cheap cache hit, not a re-encode). Warm jobs run
+through the engine's job queue, in order behind any generation
+already running: warming never jumps the queue and never blocks a
+generation job. The handler waits up to 120 s for the jobs; if the
+queue is still busy it answers 202 `{"status":"warming","ids":[…]}`
+and the client polls `/api/jobs/<id>` instead. A gallery/synthetic
+engine answers 409 (no text encoder to warm); an empty/overlong
+prompt answers 400, like generate.
+
 ## Text encoding speedups — what was done, what was not
 
 1. **Embedding cache — implemented** (`serve.rs`, `EmbedCache` +

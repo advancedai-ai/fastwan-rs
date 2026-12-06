@@ -120,6 +120,22 @@ impl TextQuant {
     }
 }
 
+/// Startup encoder warm-up policy.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Warm {
+    /// Default: tiny warms the default prompt at startup, standard does not.
+    Auto,
+    /// Never warm at startup (`--no-warm-encoder`).
+    Off,
+    /// Warm these prompts at startup (empty = the default short prompt).
+    /// `--warm-encoder` alone, or `--warm-prompt <p>` (repeatable, implies
+    /// `--warm-encoder`).
+    Prompts(Vec<String>),
+}
+
+/// The prompt a bare `--warm-encoder` (and a bare `POST /api/warm`) warms.
+pub const DEFAULT_WARM_PROMPT: &str = "a red fox in a meadow";
+
 pub struct Settings {
     pub addr: String,
     pub weights: Weights,
@@ -143,6 +159,8 @@ pub struct Settings {
     pub embed_cache: Option<PathBuf>,
     /// UMT5 precision the tiny server opens (`text_encoder_q8/` etc).
     pub text_quant: TextQuant,
+    /// Startup encoder warm-up policy (see `Warm`).
+    pub warm: Warm,
 }
 
 impl Settings {
@@ -250,12 +268,14 @@ impl Shared {
     }
 }
 
-/// What a job produces: decoded video (the default) or the denoised
-/// latent for the decode-only client (`fastwan_core::latent`).
+/// What a job produces: decoded video (the default), the denoised
+/// latent for the decode-only client (`fastwan_core::latent`), or
+/// nothing but a cached encoding (`POST /api/warm`).
 #[derive(Clone, Copy, PartialEq)]
 enum OutputKind {
     Video,
     Latents,
+    Warm,
 }
 
 impl OutputKind {
@@ -263,6 +283,7 @@ impl OutputKind {
         match self {
             Self::Video => "video",
             Self::Latents => "latents",
+            Self::Warm => "warm",
         }
     }
 }
@@ -365,6 +386,18 @@ impl EmbedCache {
     }
 }
 
+/// One prompt's warm-up result, for the log and `/api/info`.
+/// A prompt that fails validation (empty / overlong / >512 tokens)
+/// is reported with `error` and skipped — a bad warm-up prompt must
+/// never fail the server or cache a bad prompt.
+pub struct WarmResult {
+    pub prompt: String,
+    pub cache: String,
+    pub tokens: usize,
+    pub secs: f64,
+    pub error: Option<String>,
+}
+
 /// UMT5 behind the embedding cache: `encode` serves a hit without
 /// touching the encoder, and persists a fresh encode to the cache
 /// directory in gallery format (best-effort). The encoder itself is
@@ -448,13 +481,34 @@ impl CachedEncoder {
         Ok((full, tokens, EmbedSource::Fresh, key))
     }
 
-    /// Tiny-mode startup warm-up: one short encode, discarded, so the
-    /// first real request does not pay the first-call cost.
-    fn warmup(&mut self) -> Result<f64> {
-        let t0 = Instant::now();
-        let _ = self.encode("a red fox in a meadow")?;
-        Ok(t0.elapsed().as_secs_f64())
+    /// Startup / on-demand warm-up: encode each prompt so it lands in
+    /// the embedding cache (a repeat is a cheap cache hit, not a
+    /// re-encode). Returns one result per prompt, in order.
+    fn warmup_many(&mut self, prompts: &[String]) -> Vec<WarmResult> {
+        prompts
+            .iter()
+            .map(|p| {
+                let t0 = Instant::now();
+                match self.encode(p) {
+                    Ok((_, tokens, source, _)) => WarmResult {
+                        prompt: p.clone(),
+                        cache: source.name().into(),
+                        tokens,
+                        secs: t0.elapsed().as_secs_f64(),
+                        error: None,
+                    },
+                    Err(e) => WarmResult {
+                        prompt: p.clone(),
+                        cache: String::new(),
+                        tokens: 0,
+                        secs: t0.elapsed().as_secs_f64(),
+                        error: Some(format!("{e:#}")),
+                    },
+                }
+            })
+            .collect()
     }
+
 }
 
 /// What the engine needs from the prompt side.
@@ -657,19 +711,62 @@ pub fn engine<B: Backend>(
     };
     stage("waiting for the GPU");
     be.sync();
-    if s.tiny {
-        // Tiny-mode warm-up: the first real request must not pay the
-        // encoder's first-call cost (and a cold cache shows up in the log
-        // now, not in a user's first request).
-        if let Text::Umt5(enc) = &mut text {
-            match enc.warmup() {
-                Ok(secs) => {
-                    eprintln!("engine: text warm-up encode {secs:.2}s");
-                    let mut info = shared.info.lock().unwrap();
-                    info["warmup_encode_s"] = json!(secs);
-                }
-                Err(e) => eprintln!("engine: text warm-up failed (continuing): {e:#}"),
+    // Startup encoder warm-up: page the UMT5 weights in and run a first
+    // encode, so the first real request is warm (~2 s) instead of cold
+    // (~60 s). Default (`Warm::Auto`): tiny warms, standard does not.
+    // `--warm-encoder` / `--warm-prompt` force it in both modes;
+    // `--no-warm-encoder` skips it. A bad warm-up prompt is skipped
+    // with a warning, never a startup failure. No-op (with a log line)
+    // without a resident UMT5: gallery/synthetic engines have nothing
+    // to page in.
+    let warm_prompts: Option<Vec<String>> = match &s.warm {
+        Warm::Off => None,
+        Warm::Auto => {
+            if s.tiny {
+                Some(vec![DEFAULT_WARM_PROMPT.to_string()])
+            } else {
+                None
             }
+        }
+        Warm::Prompts(v) if v.is_empty() => Some(vec![DEFAULT_WARM_PROMPT.to_string()]),
+        Warm::Prompts(v) => Some(v.clone()),
+    };
+    if let Some(prompts) = warm_prompts {
+        match &mut text {
+            Text::Umt5(enc) => {
+                let results = enc.warmup_many(&prompts);
+                let total: f64 = results.iter().map(|r| r.secs).sum();
+                let warmed = results.iter().any(|r| r.error.is_none());
+                for r in &results {
+                    match &r.error {
+                        Some(e) => {
+                            eprintln!("engine: warm-up skipped {:?}: {e}", r.prompt)
+                        }
+                        None => eprintln!(
+                            "engine: warm-up {:?}: {} ({:.2}s, {} tokens)",
+                            r.prompt, r.cache, r.secs, r.tokens
+                        ),
+                    }
+                }
+                eprintln!("engine: text warm-up {total:.2}s");
+                let mut info = shared.info.lock().unwrap();
+                info["warmup_encode_s"] = json!(total);
+                info["warmup_prompts"] = json!(
+                    results
+                        .iter()
+                        .map(|r| json!({
+                            "prompt": r.prompt, "cache": r.cache,
+                            "tokens": r.tokens, "secs": r.secs, "error": r.error,
+                        }))
+                        .collect::<Vec<_>>()
+                );
+                if warmed {
+                    info["encoder_warm"] = json!(true);
+                }
+            }
+            _ => eprintln!(
+                "engine: --warm-encoder is a no-op here: no resident text encoder (gallery/synthetic engine)"
+            ),
         }
     }
     {
@@ -707,6 +804,18 @@ pub fn engine<B: Backend>(
                 j.cache_key = key;
                 j.stage = Stage::Preparing;
             });
+            // A UMT5 encode just ran (fresh) or was served from the cache
+            // (hit): either way the encoder's weights are paged in, so the
+            // encoder is warm from here on. Gallery/synthetic encodes
+            // never report Fresh/CacheHit, so they cannot set this.
+            if matches!(source, EmbedSource::Fresh | EmbedSource::CacheHit) {
+                shared.info.lock().unwrap()["encoder_warm"] = json!(true);
+            }
+            if output == OutputKind::Warm {
+                // Encode-only job (POST /api/warm): the embeddings are
+                // cached, there is nothing to denoise or decode.
+                return Ok(());
+            }
             let opt = Options {
                 geometry,
                 seed,
@@ -925,6 +1034,51 @@ fn parse_latents_request(body: &str, s: &Settings) -> Result<(String, Geometry, 
     Ok((prompt, g, seed))
 }
 
+/// One warm-up prompt: the same shape validation as generate (trim,
+/// empty, >2000 chars). >512 tokens is checked by the encoder itself
+/// and reported per prompt in the /api/warm response, not here.
+fn validate_warm_prompt(p: &str) -> Result<String, String> {
+    let p = p.trim().to_string();
+    if p.is_empty() {
+        return Err("Write a prompt first.".into());
+    }
+    if p.chars().count() > 2000 {
+        return Err("Prompts are limited to 2000 characters.".into());
+    }
+    Ok(p)
+}
+
+/// POST /api/warm body: `{}` (the default prompt), `{"prompt": "..."}`
+/// or `{"prompts": ["...", ...]}`.
+fn parse_warm_request(body: &str) -> Result<Vec<String>, String> {
+    let v: Value = serde_json::from_str(body).map_err(|e| format!("body is not JSON: {e}"))?;
+    if let Some(p) = v.get("prompt") {
+        let p = p
+            .as_str()
+            .ok_or("`prompt` must be a string.")?;
+        return Ok(vec![validate_warm_prompt(p)?]);
+    }
+    if let Some(ps) = v.get("prompts") {
+        let ps = ps
+            .as_array()
+            .ok_or("`prompts` must be an array of strings.")?;
+        let mut out = Vec::with_capacity(ps.len());
+        for p in ps {
+            let p = p
+                .as_str()
+                .ok_or("`prompts` must be an array of strings.")?;
+            out.push(validate_warm_prompt(p)?);
+        }
+        if out.is_empty() {
+            return Err(
+                "`prompts` is empty: give at least one prompt, or {} for the default.".into(),
+            );
+        }
+        return Ok(out);
+    }
+    Ok(vec![DEFAULT_WARM_PROMPT.to_string()])
+}
+
 /// The CSRF guard shared by both POST endpoints: a cross-site form or
 /// `text/plain` fetch skips the CORS preflight, so check the origin and
 /// content type here.
@@ -1049,6 +1203,13 @@ pub fn serve(
             "profile": if s.tiny { "tiny" } else { "standard" },
             "latents": true, "embed_cache": s.embed_cache.is_some(),
             "text_quant": s.text_quant.as_str(),
+            // Has the resident encoder done its first encode yet (startup
+            // warm-up, a warm job, or any fresh/cached encode)? `ready`
+            // only means the engine loaded; it does not imply warm.
+            // `warmup_encode_s` (total seconds) appears once a startup
+            // warm-up has run; `warmup_prompts` lists its per-prompt
+            // results (see `WarmResult`).
+            "encoder_warm": false, "warmup_prompts": [],
         })),
         next: Mutex::new(1),
     });
@@ -1241,6 +1402,175 @@ pub fn serve(
                     }
                 }
             }
+            (tiny_http::Method::Post, "/api/warm") => {
+                // On-demand encoder warm-up: encode each prompt so it lands
+                // in the embedding cache. Same CSRF/origin guard and
+                // readiness check as /api/generate. Warm jobs run through
+                // the engine's job queue, in order, behind any generation
+                // already running — warming never jumps the queue and never
+                // blocks a generation job. The handler waits for the jobs
+                // (up to 120 s) and returns the per-prompt results; if the
+                // queue is still busy after that, it answers 202 with the
+                // job ids so the client can poll /api/jobs/<id> instead.
+                // A cold first encode can take ~60 s; a warm one ~2 s and a
+                // cache hit is instant — the response says which it was.
+                if let Err(e) = check_json_origin(&req, &cors) {
+                    respond_json(req, 403, &json!({"error": e}), &cors);
+                    continue;
+                }
+                let mut body = String::new();
+                if req
+                    .as_reader()
+                    .take(64 * 1024)
+                    .read_to_string(&mut body)
+                    .is_err()
+                {
+                    respond_json(req, 400, &json!({"error": "unreadable body"}), &cors);
+                    continue;
+                }
+                let info = shared.info.lock().unwrap().clone();
+                if !info["ready"].as_bool().unwrap_or(false) {
+                    let msg = info["error"]
+                        .as_str()
+                        .map(|e| format!("The engine failed to start: {e}"))
+                        .unwrap_or_else(|| {
+                            "The engine is still loading the model. Try again in a moment.".into()
+                        });
+                    respond_json(req, 503, &json!({"error": msg}), &cors);
+                    continue;
+                }
+                let prompts = match parse_warm_request(&body) {
+                    Err(e) => {
+                        respond_json(req, 400, &json!({"error": e}), &cors);
+                        continue;
+                    }
+                    Ok(p) => p,
+                };
+                // No resident encoder: gallery/synthetic engines have
+                // nothing to warm (gallery prompts are precomputed, the
+                // synthetic model's embeddings are random). Gallery first:
+                // it is the more actionable reason on an engine that has
+                // both (a synthetic gallery engine).
+                if !info["gallery"].is_null() || info["synthetic"].as_bool().unwrap_or(false) {
+                    let msg = if !info["gallery"].is_null() {
+                        let n = info["gallery"].as_array().map(|g| g.len()).unwrap_or(0);
+                        format!(
+                            "This engine has no text encoder to warm: it only serves its {n} gallery prompts."
+                        )
+                    } else {
+                        "This engine has no text encoder to warm (synthetic model).".to_string()
+                    };
+                    respond_json(req, 409, &json!({"error": msg}), &cors);
+                    continue;
+                }
+                // Dedupe by normalised prompt, keeping order: a repeat in
+                // one call would just be a cache hit on the second encode.
+                let mut uniq: Vec<String> = Vec::with_capacity(prompts.len());
+                for p in prompts {
+                    let k = fastwan_text::clean_prompt(&p);
+                    if !uniq.iter().any(|q| fastwan_text::clean_prompt(q) == k) {
+                        uniq.push(p);
+                    }
+                }
+                // Atomic queue check: refuse the whole call rather than
+                // warming half the prompts when the queue is full.
+                let queued = shared
+                    .jobs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|j| matches!(j.stage, Stage::Queued))
+                    .count();
+                if queued + uniq.len() > MAX_QUEUE {
+                    respond_json(
+                        req,
+                        429,
+                        &json!({"error": "Three clips are already waiting. Try again when one finishes."}),
+                        &cors,
+                    );
+                    continue;
+                }
+                let t0 = Instant::now();
+                let mut ids = Vec::with_capacity(uniq.len());
+                // `req` cannot be moved inside the enqueue loop, so
+                // collect the error and answer after the loop.
+                let mut enqueue_err: Option<String> = None;
+                for p in &uniq {
+                    match enqueue(
+                        &shared,
+                        &tx,
+                        p.clone(),
+                        fastwan_core::tiny::tiny_geometry(),
+                        0,
+                        0,
+                        OutputKind::Warm,
+                    ) {
+                        Err(e) => {
+                            enqueue_err = Some(e);
+                            break;
+                        }
+                        Ok(id) => ids.push(id),
+                    }
+                }
+                if let Some(e) = enqueue_err {
+                    respond_json(req, 429, &json!({"error": e}), &cors);
+                    continue;
+                }
+                let mut results: Vec<Value> = Vec::with_capacity(ids.len());
+                let mut done = true;
+                for (p, id) in uniq.iter().zip(ids.iter()) {
+                    let mut r: Option<Value> = None;
+                    for _ in 0..1200 {
+                        // `with` returns None when the job is gone;
+                        // flatten so `r` is Some only once the job is done
+                        // or failed (a still-running job yields None).
+                        r = shared
+                            .with(*id, |j| match j.stage {
+                                Stage::Done => Some(json!({
+                                    "prompt": p, "cache": j.cache,
+                                    "tokens": j.tokens, "encode_s": j.encode_s,
+                                })),
+                                Stage::Failed => Some(json!({
+                                    "prompt": p,
+                                    "error": j.error.clone().unwrap_or_else(|| "warm-up failed".into()),
+                                })),
+                                _ => None,
+                            })
+                            .flatten();
+                        if r.is_some() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                    match r {
+                        Some(v) => results.push(v),
+                        None => {
+                            done = false;
+                            break;
+                        }
+                    }
+                }
+                if !done {
+                    respond_json(
+                        req,
+                        202,
+                        &json!({"status": "warming", "ids": ids}),
+                        &cors,
+                    );
+                    continue;
+                }
+                let already_warm = results.iter().all(|r| r["cache"] == "hit");
+                respond_json(
+                    req,
+                    200,
+                    &json!({
+                        "results": results,
+                        "total_s": t0.elapsed().as_secs_f64(),
+                        "already_warm": already_warm,
+                    }),
+                    &cors,
+                );
+            }
             (tiny_http::Method::Get, p) if p.starts_with("/api/jobs/") => {
                 let rest = &p["/api/jobs/".len()..];
                 let (id_s, kind) = match rest.strip_suffix("/frames") {
@@ -1352,6 +1682,7 @@ mod tests {
             tiny: true,
             embed_cache: None,
             text_quant: TextQuant::Q8,
+            warm: Warm::Auto,
         }
     }
 
@@ -1471,6 +1802,45 @@ mod tests {
         assert_eq!(v["latent"]["latent_h"], 34);
         assert_eq!(v["latent"]["latent_w"], 60);
         assert_eq!(v["cache"], "fresh");
+    }
+
+    #[test]
+    fn parse_warm_request_default_single_and_multiple() {
+        assert_eq!(
+            parse_warm_request(r#"{}"#).unwrap(),
+            vec![DEFAULT_WARM_PROMPT.to_string()]
+        );
+        assert_eq!(
+            parse_warm_request(r#"{"prompt": "  a red fox  "}"#).unwrap(),
+            vec!["a red fox".to_string()]
+        );
+        assert_eq!(
+            parse_warm_request(r#"{"prompts": ["one", "two"]}"#).unwrap(),
+            vec!["one".to_string(), "two".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_warm_request_rejects_empty_overlong_and_bad_types() {
+        assert!(parse_warm_request(r#"{"prompt": "   "}"#).is_err());
+        let long = "x".repeat(2001);
+        assert!(parse_warm_request(&format!(r#"{{"prompt": "{long}"}}"#)).is_err());
+        assert!(parse_warm_request(r#"{"prompt": 7}"#).is_err());
+        assert!(parse_warm_request(r#"{"prompts": "one"}"#).is_err());
+        assert!(parse_warm_request(r#"{"prompts": []}"#).is_err());
+        assert!(parse_warm_request(r#"{"prompts": ["one", 2]}"#).is_err());
+        assert!(parse_warm_request("not json").is_err());
+    }
+
+    #[test]
+    fn enqueue_warm_job_reports_output_warm() {
+        let shared = test_shared();
+        let (tx, _rx) = mpsc::channel::<u64>();
+        let g = fastwan_core::tiny::tiny_geometry();
+        let id = enqueue(&shared, &tx, "a red fox".into(), g, 0, 0, OutputKind::Warm).unwrap();
+        let v = shared.with(id, |j| j.status()).unwrap();
+        assert_eq!(v["output"], "warm");
+        assert_eq!(v["stage"], "queued");
     }
 
     #[test]

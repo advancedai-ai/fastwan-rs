@@ -217,6 +217,21 @@ enum Cmd {
         /// are persisted here. Tiny only.
         #[arg(long)]
         embed_cache: Option<PathBuf>,
+        /// Warm the text encoder at startup: page the UMT5 weights in and
+        /// run a first encode, so the first real prompt is warm (~2 s)
+        /// instead of cold (~60 s). Tiny warms by default; standard does
+        /// not. No-op (with a log line) on gallery/synthetic engines.
+        #[arg(long, default_value_t = false)]
+        warm_encoder: bool,
+        /// Prompts to pre-encode at startup (repeatable; implies
+        /// --warm-encoder). Each lands in the embedding cache. A bad
+        /// prompt is skipped with a warning, never a startup failure.
+        #[arg(long = "warm-prompt")]
+        warm_prompt: Vec<String>,
+        /// Skip the startup encoder warm-up (tiny's default). Conflicts
+        /// with --warm-encoder / --warm-prompt.
+        #[arg(long, default_value_t = false, conflicts_with_all = ["warm_encoder", "warm_prompt"])]
+        no_warm_encoder: bool,
     },
     /// Write a quantized copy of the DiT: block linears as int8 / 4-bit codes,
     /// everything else f16 (the browser download format; see
@@ -512,8 +527,22 @@ fn main() -> Result<()> {
             profile,
             text_quant,
             embed_cache,
+            warm_encoder,
+            warm_prompt,
+            no_warm_encoder,
         } => {
             let tiny = profile == Profile::Tiny;
+            // Startup warm-up policy: --no-warm-encoder skips it outright;
+            // --warm-encoder / --warm-prompt force it in both profiles
+            // (an empty list means the default prompt); otherwise tiny
+            // warms by default and standard does not.
+            let warm = if no_warm_encoder {
+                serve::Warm::Off
+            } else if warm_encoder || !warm_prompt.is_empty() {
+                serve::Warm::Prompts(warm_prompt)
+            } else {
+                serve::Warm::Auto
+            };
             // --profile tiny implies Q4 when --weights is absent; an
             // explicit non-Q4 --weights is still rejected below.
             let w = attn.weights(tiny);
@@ -595,6 +624,7 @@ fn main() -> Result<()> {
                 tiny,
                 embed_cache,
                 text_quant: text_quant.unwrap_or(serve::TextQuant::Fp16),
+                warm,
             };
             serve::serve(settings, move |s, shared, rx| {
                 with_backend!(backend, |be| serve::engine(be, s, shared, rx))
