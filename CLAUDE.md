@@ -73,6 +73,25 @@ State and invariants only; the reasoning is in `docs/design.md`.
   (`docs/runs/2026-11-18-vast-4090-merge-check`). VSA check cases take
   bf16-representable inputs: CUDA's bf16 upload rounding flips top-k picks
   on near-ties of random scores (0.29 on a draw main's new cases produced).
+- Wan2.1-T2V-14B (`WanConfig::wan21_14b`; `SafetensorsDir::wan_config`
+  infers any Wan DiT's config from its shapes, so `generate` / `quantize`
+  take it unflagged) with LongLive-Plug's few-step LoRA
+  (`generate --schedule longlive-plug --adapter FILE[:STRENGTH]`, Apache-2.0):
+  `DmdSchedule::longlive_plug_wan` is LightX2V's step-distill ladder from the
+  adapter's `inference_config.json` (1000 / 750 / 500 / 250 shifted 5:
+  σ 1 / 0.9375 / 0.833 / 0.625, timesteps σ·1000 fractional, Euler
+  `x − (σ − σ_next)·v`, last step x0, no CFG; `DmdSchedule::renoise` false).
+  Adapters (`fastwan_core::lora`: Wan or Diffusers names, PEFT / ComfyUI
+  prefixes, per-module `.alpha`) stay **unmerged** branches on the block
+  linears, never merged into the bf16 / f16 device weights: W x, then x·Aᵀ
+  and ·Bᵀ in 2048-row chunks, `Backend::add_act` adding the delta before
+  the FFN's GELU; fused QKV / KV get a block-diagonal B, stacked adapters
+  concatenate ranks (the CFG LoRA at 0.5 stacks on the few-step one, as
+  LongLive-Plug combines them for Wan). The checker holds the branches to
+  the merged f32 weights on the CPU (1.4e-7). RTX PRO 6000 Server Edition
+  (580.178.04): 832×480×81 in 24.9 s after load (4 × 5.65 s, the branch
+  0.48 s of each), 33 GB; the same 4 steps without the adapter make a grey
+  blur (`docs/runs/2026-11-19-vast-pro6000-wan14b-plug`).
 - LightX2V: LightTAE (`lighttaew2_1[_v2]`) is TAEHV's network on raw VAE
   latents: `TaeConfig::lighttaew2_1` (chosen by file name) applies `z·std +
   mean` (Wan 2.1 VAE stats; a 1×1 diagonal conv on the device, so
@@ -116,6 +135,12 @@ State and invariants only; the reasoning is in `docs/design.md`.
 - WebGPU refuses software adapters for bench/generate/serve
   (`FASTWAN_ALLOW_SOFTWARE=1` overrides): a missing driver dependency makes
   wgpu fall back to llvmpipe silently.
+- CUDA kernels load as SASS: NVRTC compiles `kernels.cu` for the device's
+  own SM (`sass_arch`, `compile_cubin`, `nvrtcGetCUBIN`), PTX for
+  `compute_XY` only as a fallback (fastvideo-rs's `nvrtc_sass` rule: NVRTC
+  13.4 PTX did not load on driver R595, CUDA_ERROR_UNSUPPORTED_PTX_VERSION).
+  `cargo test -p fastwan-cuda` compiles cubins for sm_89 / sm_120 with
+  libnvrtc alone.
 - WGSL kernels and their CUDA twins share structure (`fw_<op>` in
   `kernels.cu`). Change both. `fw_` because `norm` collides with a CUDA builtin.
 - Shader change → `python3 web/build.py` (the test page inlines the shaders;
@@ -153,6 +178,23 @@ State and invariants only; the reasoning is in `docs/design.md`.
   4090 it cuts peak VRAM by 1.3 GB (CUDA) / 1.5 GB (WebGPU) at equal speed,
   and moves the clip less than switching backends does: 34.6 dB vs a 33.5 dB
   bf16-vs-f32 baseline (`docs/runs/2026-11-03-vast-4090-int8`). Off by default.
+- `--weights fp8` (opt-in, load-time only; `quant::F8` + `fq8_rows`): W8A8,
+  E4M3 weights per output row and each token's activations per row at every
+  block linear. CUDA sm_89+: `fw_fp8_quant_rows` → cuBLASLt E4M3 GEMM (f32
+  accumulate, bf16 out) → `fw_fp8_epilogue` (scales, bias, GELU); older GPUs
+  or `FASTWAN_CUDA_NO_FP8=1`: the same rounded values in bf16. E4M3 is coded
+  in software on every backend (round to nearest even, saturate at 448) so
+  codes match the CPU bit for bit. RTX 4090: clip denoise −5.6%, long video
+  −7.8%, −1.0 to −1.3 GB, clip 21.6–27.4 dB vs native (int8 29.9), no
+  artifacts. The GEMMs halve but the two extra activation passes eat most of
+  it (`docs/runs/2026-11-24-vast-4090-fp8-option`). A per-tensor activation
+  scale (fp8t, tried and removed) does not fuse them: cuBLASLt on sm_89 has
+  no FP8 kernel with a device alpha vector, so it was slower than fp8
+  (`docs/runs/2026-11-24-vast-4090-fp8-per-tensor`); only per-tensor weight
+  scales too would fuse, untried. Not offered in the browser.
+- int8 browser variants are public (`i8`, `si8` in the manifest: 1.56 / 1.49
+  GB vs 2.98 / 2.84 GB f16): GPU memory −1.1 to −1.3 GB, quality like a
+  backend switch, 13–14% slower in Chrome (`docs/runs/2026-11-24-vast-4090-int8-fp8-eval`).
 - 4-bit (`--weights int4[-hqq][-gN][-ffn]`, `quant::Q4`): real kernels on all
   three backends. Every variant changes the sample for a seed (fox 21–23 dB vs
   int8's 34.6) without visible artifacts. Quantized checkpoints
@@ -270,3 +312,19 @@ State and invariants only; the reasoning is in `docs/design.md`.
 - Tests: `cargo test --workspace` (needs a Vulkan driver for the WebGPU suite:
   `mesa-vulkan-drivers`); NVRTC kernel compile needs libnvrtc on
   `LD_LIBRARY_PATH` (`pip install nvidia-cuda-nvrtc-cu12`).
+- Releases: semantic-release (`.releaserc.json`, tooling pinned in
+  `package.json`) runs on every push to `main` (`release.yml`). Conventional
+  Commits decide the version (`feat` minor, `fix` / `perf` / `revert` patch,
+  `!` or a `BREAKING CHANGE:` footer minor while the major is 0, everything
+  else releases nothing); the repo squash-merges, so the **PR title** is the
+  commit and the `pr-title` check enforces the form. It tags `vX.Y.Z` and
+  writes the notes into a draft GitHub release; the binaries are then built
+  from the tag with the version stamped into the checkout
+  (`scripts/release/stamp-version.sh`: Cargo.toml / Cargo.lock in git stay at
+  0.1.0, nothing is pushed back to `main`, `fastwan --version` is the tag)
+  and attached, and the draft is published only when every asset is there.
+  Assets: `fastwan-<version>-x86_64-linux-cuda12.tar.gz` (`--features cuda`) and `…-cuda13.tar.gz` (`--features cuda-13`), both with the WebGPU and CPU backends, each with a `.sha256`. The browser build (`fastwan-web`) and the Pages site are not part of it. A failed build job is
+  re-run from the Actions tab; a new push would release the next version and
+  strand the draft. A repo with no `vX.Y.Z` tag makes the workflow stop
+  rather than release 1.0.0: tag the current version once. Untested until
+  the first release runs; the first one is the test.

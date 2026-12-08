@@ -36,6 +36,21 @@ gives a different sample per seed rather than a worse one; peak VRAM 3.4 GB
 `--backend auto` picks CUDA when it is built in and a device answers, and
 WebGPU otherwise.
 
+## Install
+
+Prebuilt Linux x86_64 binaries are attached to every [GitHub release](https://github.com/zaitrarrio/fastwan-rs/releases),
+with release notes and a `.sha256` per file. Pick the CUDA generation your driver supports
+(12.8 needs R570+); the CUDA libraries are loaded at run time, and the WebGPU and CPU backends
+are in the same binary.
+
+```bash
+tar -xzf fastwan-<version>-x86_64-linux-cuda12.tar.gz
+./fastwan-<version>-x86_64-linux-cuda12/fastwan --version
+```
+
+Versions come from Conventional Commit PR titles (`feat:`, `fix:`, `perf:`, `!` for breaking) through
+semantic-release; `docs/` and `chore:` changes release nothing.
+
 ## Use
 
 ```bash
@@ -158,6 +173,26 @@ Forcing's MemRoPE memory and wants its own checkpoint instead:
 `task clip:causal MEMORY=memrope TRANSFORMER=path/to/self-forcing.safetensors`
 runs the same rollout from the Taskfile. If `--causal` prints a warning about
 the stock dense transformer, stop: the video it produces will not be coherent.
+
+### Wan2.1-T2V-14B in four steps (LongLive-Plug)
+
+LongLive-Plug's few-step LoRA turns the 14B base model (50 steps + CFG) into a
+4-forward model. The adapter stays an unmerged branch, and the config comes
+from the checkpoint:
+
+```bash
+huggingface-cli download Wan-AI/Wan2.1-T2V-14B-Diffusers --include "transformer/*" --local-dir wan14b
+huggingface-cli download Efficient-Large-Model/LongLive-Plug-Wan2.1-T2V-14B-few-step generator_lora_lightx2v.safetensors --local-dir plug
+./target/release/fastwan quantize --transformer wan14b/transformer --weights native --out wan14b-f16.safetensors
+./target/release/fastwan generate --transformer wan14b-f16.safetensors --tae fastwan/taew2_1.safetensors \
+    --text-encoder fastwan/text_encoder --tokenizer fastwan/tokenizer/tokenizer.json --prompt "a fox in snow" \
+    --schedule longlive-plug --adapter plug/generator_lora_lightx2v.safetensors --out fox14b.y4m
+```
+
+Its CFG adapter (`…-T2V-14B-cfg`, `adapter_model.safetensors`) stacks on top
+with `--adapter adapter_model.safetensors:0.5`; the strength is the guidance
+knob. On an RTX PRO 6000 Server Edition a 832×480×81 clip takes 24.9 s after
+load (4 × 5.65 s) in 33 GB (`docs/runs/2026-11-19-vast-pro6000-wan14b-plug`).
 
 ## WebGPU test page
 
