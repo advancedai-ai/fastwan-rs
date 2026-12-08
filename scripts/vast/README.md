@@ -28,7 +28,15 @@ Env: `VAST_API_KEY`, `CLOUDFLARE_API_KEY` (token with R2 read/write),
 Filters that worked (2026-11-03): one RTX 4090, `cpu_ram >= 64 GB` (the fp32
 UMT5 shards are 22 GB and the CPU encoder wants them in page cache),
 `inet_down_cost <= 0.01 $/GB`, `reliability2 >= 0.98`, `verified`. The
-27 GB weight pull took 101 s.
+27 GB weight pull took 101 s with curl per file.
+
+The boot pulls the weights with weights-rs's static `weights` CLI (`weights
+plan /root/files.txt -j 32 --progress 30` on `URL SIZE DEST` lines: ranged,
+parallel, resumable): a build uploaded to `<run>/bin/weights`
+(`FASTWAN_WEIGHTS_BIN`) wins, else `FASTWAN_WEIGHTS_URL` (default: the
+v0.1.0 release asset `weights-x86_64-linux`; `""` means curl only). If the
+CLI cannot be fetched or fails, curl per file takes over and skips files
+already at their size. The boot log prints the size and seconds.
 
 A command's output only arrives when it finishes, and there is no way to
 interrupt a running command: give each one a `timeout`, and run the cheap,
