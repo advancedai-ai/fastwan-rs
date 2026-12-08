@@ -22,16 +22,16 @@ kernel void FN(constant P& p [[buffer(0)]],
     uint g = wg_index(wid, nwg);
     threadgroup float red[256];
     if (p.op == 0u) {
-        uint half = p.hd / 2u;
+        uint half_d = p.hd / 2u;
         uint i = g * 256u + lid.x;
-        if (i >= p.heads * p.rows * half) { return; }
-        uint c = i % half;
-        uint r = (i / half) % p.rows;
-        uint h = i / (half * p.rows);
+        if (i >= p.heads * p.rows * half_d) { return; }
+        uint c = i % half_d;
+        uint r = (i / half_d) % p.rows;
+        uint h = i / (half_d * p.rows);
         uint s = p.src_off + h * p.src_stride + r * p.hd + 2u * c;
         uint o = p.dst_off + h * p.dst_stride + r * p.hd + 2u * c;
-        float co = cs[r * half + c];
-        float si = sn[r * half + c];
+        float co = cs[r * half_d + c];
+        float si = sn[r * half_d + c];
         float x1 = src[s];
         float x2 = src[s + 1u];
         dst[o] = x1 * co - x2 * si;

@@ -10,21 +10,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use crate::InitError;
-
-const COMMON: &str = include_str!("shaders/common.metal");
-const LINEAR: &str = include_str!("shaders/linear.metal");
-const CONV: &str = include_str!("shaders/conv.metal");
-const ATTENTION: &str = include_str!("shaders/attention.metal");
-const FLASH: &str = include_str!("shaders/flash.metal");
-const NORM: &str = include_str!("shaders/norm.metal");
-const HEADS: &str = include_str!("shaders/head_split.metal");
-const ELEM: &str = include_str!("shaders/elementwise.metal");
-const KV: &str = include_str!("shaders/kv.metal");
-const PACK: &str = include_str!("shaders/pack.metal");
-const UNPACK: &str = include_str!("shaders/unpack.metal");
-const MEMORY: &str = include_str!("shaders/memory.metal");
-const VSA_POOL: &str = include_str!("shaders/vsa_pool.metal");
-const VSA_COARSE: &str = include_str!("shaders/vsa_coarse.metal");
+use crate::shaders::{KEYS, key_source};
 
 /// Submit after this many recorded dispatches.
 const BATCH: usize = 64;
@@ -83,74 +69,15 @@ struct Pending {
 pub struct Metal {
     device: metal::Device,
     queue: metal::CommandQueue,
-    library: metal::Library,
+    /// One Metal library per pipeline key (see `crate::shaders`): MSL
+    /// compiles a library source as a single translation unit, so the
+    /// kernels cannot share one.
+    libraries: HashMap<String, metal::Library>,
     pipelines: Mutex<HashMap<String, metal::ComputePipelineState>>,
     pending: Mutex<Pending>,
     dummy: MBuf,
     /// The register-tiled flash kernel fits this device's threadgroup memory.
     flash_ok: bool,
-}
-
-/// A GEMM shader reading f32 weights.
-fn weight_src(src: &str, f16: bool) -> String {
-    if f16 {
-        src.replace("{W_TYPE}", "uint").replace(
-            "{W_LOAD}",
-            "half2 hh = as_type<half2>(w[i >> 1u]); return (i & 1u) == 0u ? float(hh.x) : float(hh.y);",
-        )
-    } else {
-        src.replace("{W_TYPE}", "float")
-            .replace("{W_LOAD}", "return w[i];")
-    }
-}
-
-/// A GEMM shader reading int8 codes packed 4 per word, sign-extended and
-/// scaled per group (`p.grp` columns per scale, binding 5).
-fn q8_src(src: &str) -> String {
-    src.replace("{W_TYPE}", "uint").replace(
-        "{W_LOAD}",
-        "uint b = (w[i >> 2u] >> ((i & 3u) * 8u)) << 24u; return float(as_type<int>(b) >> 24) * wscale[i / p.grp];",
-    )
-}
-
-/// The 4-bit twin: 8 codes per word, `(q - zero) * scale` per group with
-/// (scale, zero) pairs at binding 5.
-fn q4_src(src: &str) -> String {
-    src.replace("{W_TYPE}", "uint").replace(
-        "{W_LOAD}",
-        "uint c = (w[i >> 3u] >> ((i & 7u) * 4u)) & 15u; uint g = i / p.grp; return (float(c) - wscale[2u * g + 1u]) * wscale[2u * g];",
-    )
-}
-
-/// One library source: the shared helpers plus every kernel, each entry
-/// point named after its pipeline key (`kernel void FN(` -> the key).
-fn library_source() -> String {
-    let mut src = String::from(COMMON);
-    let mut add = |key: &str, body: String| {
-        src.push_str(&body.replace("kernel void FN(", &format!("kernel void {key}(")));
-    };
-    add("linear_f32", weight_src(LINEAR, false));
-    add("linear_f16", weight_src(LINEAR, true));
-    add("linear_q8", q8_src(LINEAR));
-    add("linear_q4", q4_src(LINEAR));
-    add("conv_f32", weight_src(CONV, false));
-    add("conv_f16", weight_src(CONV, true));
-    for (key, body) in [
-        ("elementwise", ELEM),
-        ("norm", NORM),
-        ("head_split", HEADS),
-        ("attention", ATTENTION),
-        ("flash", FLASH),
-        ("kv_store", KV),
-        ("pack", PACK),
-        ("unpack", UNPACK),
-        ("memory", MEMORY),
-        ("vsa_pool", VSA_POOL),
-        ("vsa_coarse", VSA_COARSE),
-    ] {
-        add(key, body.to_string());
-    }
-    src
 }
 
 impl Metal {
@@ -161,15 +88,22 @@ impl Metal {
         let queue = device.new_command_queue();
         let opts = metal::CompileOptions::new();
         opts.set_language_version(metal::MTLLanguageVersion::V2_4);
-        let library = device
-            .new_library_with_source(&library_source(), &opts)
-            .map_err(|e| InitError(format!("Metal shader compile failed: {e}")))?;
+        // Compile every pipeline's library eagerly: a broken shader
+        // fails here with the key in the message, not at first use.
+        let mut libraries = HashMap::new();
+        for key in KEYS {
+            let src = key_source(key).expect("known pipeline key");
+            let lib = device
+                .new_library_with_source(&src, &opts)
+                .map_err(|e| InitError(format!("Metal shader compile failed ({key}): {e}")))?;
+            libraries.insert(key.to_string(), lib);
+        }
         let dummy_buf = device.new_buffer(16, metal::MTLResourceOptions::StorageModeShared);
         let flash_ok = device.max_threadgroup_memory_length() >= FLASH_SHARED;
         Ok(Self {
             device,
             queue,
-            library,
+            libraries,
             pipelines: Mutex::new(HashMap::new()),
             pending: Mutex::new(Pending {
                 cb: None,
@@ -206,8 +140,11 @@ impl Metal {
         if let Some(p) = map.get(key) {
             return p.clone();
         }
-        let func = self
-            .library
+        let lib = self
+            .libraries
+            .get(key)
+            .unwrap_or_else(|| panic!("Metal library {key} missing"));
+        let func = lib
             .get_function(key, None)
             .unwrap_or_else(|e| panic!("Metal function {key} missing: {e}"));
         let p = self

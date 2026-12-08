@@ -29,7 +29,7 @@ kernel void FN(constant P& p [[buffer(0)]],
         }
         inv = rsqrt(red[0] / float(width) + p.eps);
     }
-    uint half = p.hd / 2u;
+    uint half_d = p.hd / 2u;
     for (uint pi = t; pi < width / 2u; pi += 256u) {
         uint j = 2u * pi;
         uint hh = j / p.hd;
@@ -41,7 +41,7 @@ kernel void FN(constant P& p [[buffer(0)]],
             x2 = x2 * inv * nw[j + 1u];
         }
         if (p.has_rope != 0u) {
-            uint ti = r * half + c / 2u;
+            uint ti = r * half_d + c / 2u;
             float co = cs[ti];
             float si = sn[ti];
             float y1 = x1 * co - x2 * si;

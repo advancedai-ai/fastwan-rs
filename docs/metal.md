@@ -46,13 +46,23 @@ probe — it does not compile shaders.
   (mirrors wgpu's `BATCH=64`); `flush` + `waitUntilCompleted` on
   download / write / sync.
 - **Kernels**: MSL in `crates/fastwan-metal/src/shaders/*.metal`, compiled
-  at runtime on first use via `new_library_with_source`, pipeline states
-  cached in a HashMap like wgpu. The WGSL logic is ported 1:1 where
-  possible (workgroup = threadgroup, `workgroupBarrier` =
+  eagerly in `Metal::new()` — **one `MTLLibrary` per pipeline key**
+  (17 libraries), pipeline states cached in a HashMap like wgpu. One
+  library per key is required, not stylistic: MSL compiles a library
+  source as a single translation unit, and every shader file defines
+  its own `struct P` and helpers, so concatenating them redefined `P`
+  fifteen times (Dec 8 2026 NoMac run: 261 errors, `check` never ran).
+  `crates/fastwan-metal/src/shaders.rs` assembles each key's source
+  (shared helpers + one kernel body) and `check_source` guards it on
+  Linux — see `cargo test -p fastwan-metal`. The WGSL logic is ported
+  1:1 where possible (workgroup = threadgroup, `workgroupBarrier` =
   `threadgroup_barrier`, shared = threadgroup address space).
+  Also: `half` is a reserved type name in MSL and cannot be a struct
+  member or local variable — the 16-bit K/V flag is `half_kv` and the
+  `head_dim / 2` locals are `half_d`.
 - **Attention**: register-tiled flash kernel (dense + VSA fine stage) is
   primary when `d % 16 == 0 && d <= 128`; a plain BK=16 online-softmax
-  kernel is the fallback. Both take `kstride` + `half` params so
+  kernel is the fallback. Both take `kstride` + `half_kv` params so
   `attention_kv` runs over strided / half K/V caches. `kv_caps` returns
   the flash capability for both, like wgpu.
 - **VSA**: `vsa_pool` + `vsa_coarse` (radix-select top-k, ported
@@ -71,9 +81,10 @@ probe — it does not compile shaders.
 - **No buffer recycling yet**: wgpu recycles dropped buffers
   (`Recycler`); Metal allocates a fresh `MTLBuffer` per `alloc` in v1.
   Follow-up: port the recycler.
-- **MSL compiles at runtime** on first use (one `new_library_with_source`
-  per pipeline family). First `check` pays the compile; later runs reuse
-  the in-process cache only — there is no on-disk pipeline cache yet.
+- **MSL compiles at runtime** in `Metal::new()` (one
+  `new_library_with_source` per pipeline key, 17 libraries). First
+  `check` pays the compile; later runs reuse the in-process cache
+  only — there is no on-disk pipeline cache yet.
 - **No f16 math**: weights are stored f16, math is f32. A `linear4h` /
   `flash3h`-style f16 path is a follow-up, after a real-clip PSNR check.
 - **macOS only**: off macOS the crate is a stub whose `new()` errors

@@ -3,8 +3,8 @@
 // with an online softmax, so the [sq, sk] score matrix never exists. Output
 // is written with heads merged ([sq, heads*d]).
 // `kstride` is the row stride of the K/V buffers (== sk for dense, the cache
-// stride for attention_kv); `half` reads K/V as f16 pairs packed in u32.
-struct P { uint heads; uint sq; uint sk; uint d; float scale; uint kstride; uint half; uint _c; };
+// stride for attention_kv); `half_kv` reads K/V as f16 pairs packed in u32.
+struct P { uint heads; uint sq; uint sk; uint d; float scale; uint kstride; uint half_kv; uint _c; };
 
 float unpack_half(device const uint* buf, uint i) {
     half2 h = as_type<half2>(buf[i >> 1u]);
@@ -44,7 +44,7 @@ kernel void FN(constant P& p [[buffer(0)]],
             float vv = 0.0f;
             if (jj < nk) {
                 uint g = (h * p.kstride + j0 + jj) * d + (e % d);
-                if (p.half != 0u) {
+                if (p.half_kv != 0u) {
                     kv = unpack_half(kh, g);
                     vv = unpack_half(vh, g);
                 } else {

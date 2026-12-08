@@ -9,12 +9,12 @@
 //                threadgroup memory;
 //   O += P*V     each thread owns 4 rows x d/16 columns of O in registers.
 // `kstride` is the row stride of the K/V buffers (== sk for dense, the cache
-// stride for attention_kv); `half` reads K/V as f16 pairs packed in u32.
+// stride for attention_kv); `half_kv` reads K/V as f16 pairs packed in u32.
 //
 // mode 0 dense: query rows wid.x*64 + r, key chunks of consecutive rows.
 // mode 1 VSA:   query tile wid.x (slots via `slot`), key chunk c = selected
 //               tile sel[h][qt][c]; out = O/l + coarse[h][qt] * gate[h][token].
-struct P { uint heads; uint sq; uint sk; uint d; float scale_log2; uint mode; uint nb; uint topk; uint kstride; uint half; uint _a; uint _b; };
+struct P { uint heads; uint sq; uint sk; uint d; float scale_log2; uint mode; uint nb; uint topk; uint kstride; uint half_kv; uint _a; uint _b; };
 
 float unpack_half(device const uint* buf, uint i) {
     half2 h = as_type<half2>(buf[i >> 1u]);
@@ -100,7 +100,7 @@ kernel void FN(constant P& p [[buffer(0)]],
                 float kv = 0.0f;
                 if (ktok != PAD) {
                     uint g = (h * p.kstride + ktok) * d + d0 + kk;
-                    kv = (p.half != 0u) ? unpack_half(kh, g) : k[g];
+                    kv = (p.half_kv != 0u) ? unpack_half(kh, g) : k[g];
                 }
                 buf[1024u + kk * 64u + r] = kv;
             }
@@ -157,7 +157,7 @@ kernel void FN(constant P& p [[buffer(0)]],
                 float vv = 0.0f;
                 if (ktok != PAD) {
                     uint g = (h * p.kstride + ktok) * d + col;
-                    vv = (p.half != 0u) ? unpack_half(vh, g) : v[g];
+                    vv = (p.half_kv != 0u) ? unpack_half(vh, g) : v[g];
                 }
                 buf[kk * 128u + col] = vv;
             }

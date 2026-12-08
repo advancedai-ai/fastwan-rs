@@ -16,6 +16,9 @@
 //! Non-macOS targets compile a stub whose `new()` reports that Metal
 //! requires macOS, so the workspace still checks everywhere.
 
+#[cfg(any(target_os = "macos", test))]
+mod shaders;
+
 #[cfg(target_os = "macos")]
 mod imp;
 #[cfg(target_os = "macos")]
