@@ -1,4 +1,4 @@
-//! `fastwan`: plan, check, bench and generate FastWan on CPU, WebGPU or CUDA.
+//! `fastwan`: plan, check, bench and generate FastWan on CPU, WebGPU, CUDA or Metal.
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -26,7 +26,7 @@ mod worker;
 #[derive(Parser)]
 #[command(
     name = "fastwan",
-    about = "FastWan text-to-video on CPU, WebGPU or CUDA"
+    about = "FastWan text-to-video on CPU, WebGPU, CUDA or Metal"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -35,11 +35,14 @@ struct Cli {
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
 enum BackendKind {
-    /// CUDA when built in and a device is present, else WebGPU (Vulkan/DX12/Metal: NVIDIA, AMD, Intel, Apple).
+    /// Metal on macOS when built in and a device is present, else CUDA when
+    /// built in and a device is present, else WebGPU (Vulkan/DX12/Metal: NVIDIA, AMD, Intel, Apple).
     Auto,
     Cpu,
     Wgpu,
     Cuda,
+    /// Native Metal (Apple Silicon Macs only; needs `--features metal`).
+    Metal,
 }
 
 /// Deployment profile. `standard` is the existing behaviour, unchanged.
@@ -52,7 +55,6 @@ enum Profile {
     Standard,
     Tiny,
 }
-
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
 enum AttnKind {
@@ -385,7 +387,7 @@ enum Cmd {
         /// Where each job gets its own working directory.
         #[arg(long, default_value = "/tmp/fastwan-jobs")]
         work_dir: PathBuf,
-    }
+    },
 }
 
 /// `generate --causal --memory`.
@@ -429,6 +431,17 @@ macro_rules! with_backend {
                     bail!("built without CUDA: cargo build --release --features cuda")
                 }
             }
+            BackendKind::Metal => {
+                #[cfg(all(target_os = "macos", feature = "metal"))]
+                {
+                    let $be = fastwan_metal::Metal::new().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    $body
+                }
+                #[cfg(not(all(target_os = "macos", feature = "metal")))]
+                {
+                    bail!("built without Metal: cargo build --release --features metal (macOS only)")
+                }
+            }
         }
     }};
 }
@@ -444,6 +457,10 @@ static ALLOW_SW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 fn resolve(kind: BackendKind) -> BackendKind {
     if kind != BackendKind::Auto {
         return kind;
+    }
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    if fastwan_metal::Metal::available() {
+        return BackendKind::Metal;
     }
     #[cfg(feature = "cuda")]
     if fastwan_cuda::Cuda::new(0).is_ok() {
@@ -740,11 +757,7 @@ fn main() -> Result<()> {
             // caller who passes the clap defaults (832×480×81) has not
             // asked for a size, so they get the tiny defaults, and any
             // other explicit size must still fit the 2 GiB budget.
-            let g = if tiny
-                && shape.width == 832
-                && shape.height == 480
-                && shape.frames == 81
-            {
+            let g = if tiny && shape.width == 832 && shape.height == 480 && shape.frames == 81 {
                 fastwan_core::tiny::tiny_geometry()
             } else {
                 shape.geometry()?
@@ -754,9 +767,7 @@ fn main() -> Result<()> {
                     quant: w,
                     causal,
                     vsa: matches!(attn.get(), Some(fastwan_model::Attention::Vsa { .. })),
-                    text_encoder: prompt.is_some()
-                        || text_encoder.is_some()
-                        || tokenizer.is_some(),
+                    text_encoder: prompt.is_some() || text_encoder.is_some() || tokenizer.is_some(),
                     embeds: embeds.is_some(),
                     upscale: upscale.is_some(),
                     geometry: g,
@@ -835,7 +846,9 @@ fn main() -> Result<()> {
             latents,
             out,
             tae_chunk,
-        } => with_backend!(backend, |be| decode_latents(&be, &tae, &latents, &out, tae_chunk)?),
+        } => with_backend!(backend, |be| decode_latents(
+            &be, &tae, &latents, &out, tae_chunk
+        )?),
         Cmd::TinyCheck {
             transformer,
             tae,
@@ -1329,13 +1342,20 @@ fn decode_latents<B: Backend>(
     }
     let tae = TaeHv::load(be, tcfg, &tsrc)?;
     let mut t = fastwan_model::Timings::default();
-    let video = Pipeline::<B>::decode_only(be, &tae, &file.latent, &file.geometry, tae_chunk, &mut t);
+    let video =
+        Pipeline::<B>::decode_only(be, &tae, &file.latent, &file.geometry, tae_chunk, &mut t);
     println!(
         "decode (TAEHV) {:.3}s -> {} frames {}x{} (seed {})",
         t.decode_s, video.frames, video.width, video.height, file.seed
     );
     write_y4m(out, &video, 16)?;
-    println!("wrote {} ({} frames {}x{})", out.display(), video.frames, video.width, video.height);
+    println!(
+        "wrote {} ({} frames {}x{})",
+        out.display(),
+        video.frames,
+        video.width,
+        video.height
+    );
     let _ = t0;
     Ok(())
 }
@@ -1355,8 +1375,7 @@ fn safetensors_metadata(path: &Path) -> Result<std::collections::HashMap<String,
     f.read_exact(&mut header)?;
     let v: serde_json::Value = serde_json::from_slice(&header)
         .with_context(|| format!("{}: bad safetensors header", path.display()))?;
-    Ok(v
-        .get("__metadata__")
+    Ok(v.get("__metadata__")
         .and_then(|m| m.as_object())
         .map(|m| {
             m.iter()
@@ -1420,7 +1439,10 @@ fn tiny_check(
         );
     }
     if transformer.is_file() {
-        match safetensors_metadata(transformer)?.get("fastwan.weights").map(String::as_str) {
+        match safetensors_metadata(transformer)?
+            .get("fastwan.weights")
+            .map(String::as_str)
+        {
             Some("int4-hqq-g64") => {}
             Some(other) => bail!(
                 "{} declares fastwan.weights = `{other}`, want `int4-hqq-g64`",
@@ -1469,7 +1491,12 @@ fn tiny_check(
             let cfg = WanConfig::fastwan_1_3b();
             let e = crate::gallery::load_embeds(p, &cfg)?;
             embed_bytes = std::fs::metadata(p)?.len();
-            embed_note = format!("{} ({} tokens, {:.1} KiB)", p.display(), e.len() / cfg.text_dim, embed_bytes as f64 / 1024.0);
+            embed_note = format!(
+                "{} ({} tokens, {:.1} KiB)",
+                p.display(),
+                e.len() / cfg.text_dim,
+                embed_bytes as f64 / 1024.0
+            );
         }
         (None, Some(dir)) => {
             let g = crate::gallery::Gallery::open(dir)?;
@@ -1482,18 +1509,30 @@ fn tiny_check(
             );
         }
         (Some(_), Some(_)) => bail!("give --embeds or --gallery, not both"),
-        (None, None) => bail!("tiny needs precomputed embeddings: pass --embeds <file> or --gallery <dir>"),
+        (None, None) => {
+            bail!("tiny needs precomputed embeddings: pass --embeds <file> or --gallery <dir>")
+        }
     }
     let dit_bytes = bundle_bytes(transformer);
     let tae_bytes = bundle_bytes(tae);
     let total = dit_bytes + tae_bytes + embed_bytes;
     println!("tiny bundle (excludes the fastwan binary and any UMT5):");
-    println!("  DiT int4-hqq-g64  {}  {:.3} GiB", transformer.display(), gib(dit_bytes));
-    println!("  TAEHV             {}  {:.1} MiB", tae.display(), tae_bytes as f64 / (1u64 << 20) as f64);
+    println!(
+        "  DiT int4-hqq-g64  {}  {:.3} GiB",
+        transformer.display(),
+        gib(dit_bytes)
+    );
+    println!(
+        "  TAEHV             {}  {:.1} MiB",
+        tae.display(),
+        tae_bytes as f64 / (1u64 << 20) as f64
+    );
     println!("  embeddings        {embed_note}");
     println!("  total             {:.3} GiB", gib(total));
     println!();
     print!("{}", fastwan_core::tiny::budget());
-    println!("system RAM: 8 GiB; UMT5: not shipped (server encodes, or precompute with fastwan encode)");
+    println!(
+        "system RAM: 8 GiB; UMT5: not shipped (server encodes, or precompute with fastwan encode)"
+    );
     Ok(())
 }
