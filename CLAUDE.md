@@ -132,6 +132,9 @@ State and invariants only; the reasoning is in `docs/design.md`.
   CPU path is fastvideo-rs's host oracle; keep GPU kernels checked against it.
 - Rentals: `scripts/vast/` (no SSH; R2 command channel). Arm a destroy timer
   at rent time, `timeout` every command, run the decisive work first.
+  The boot pulls the weights with weights-rs's `weights plan -j 32` (its
+  release binary, `FASTWAN_WEIGHTS_URL`, or `<run>/bin/weights`; curl per
+  file when the CLI fails, skipping complete files).
 - WebGPU refuses software adapters for bench/generate/serve
   (`FASTWAN_ALLOW_SOFTWARE=1` overrides): a missing driver dependency makes
   wgpu fall back to llvmpipe silently.

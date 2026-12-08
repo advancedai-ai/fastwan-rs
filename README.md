@@ -64,6 +64,19 @@ cargo build --release --features cuda      # + CUDA (no CUDA toolkit needed to b
 ./target/release/fastwan bench --layers 4  # synthetic weights, real 480p geometry
 ```
 
+### Tasks
+
+[`Taskfile.yml`](Taskfile.yml) runs this workflow (`task --list`). It needs [Task](https://taskfile.dev).
+
+```bash
+task setup            # cargo fetch and a toolchain check
+task weights          # checkpoint + TAEHV into ./fastwan
+task build            # WebGPU + CPU; task build:cuda on NVIDIA
+task clip             # UMT5 embed, then out/<prompt>-832x480x81-s7.mp4
+```
+
+`task clip PROMPT="a crowded night market in the rain" SEED=3 BACKEND=wgpu` reuses `./gallery` when that prompt was encoded before. `task embed:gallery` encodes `web/gallery-prompts.txt`. `task serve` is the local studio. `task clip:causal` is the causal rollout and needs a converted causal checkpoint as `TRANSFORMER` (see below) — the dense FastVideo transformer degenerates to noise, then black. `MEMORY=memrope` is History Forcing's memory; `UPSCALE=` and `UPSCALE_X=2` pass the upscaler through.
+
 ### Prompt-to-clip demo
 
 ```bash
@@ -134,6 +147,32 @@ ffmpeg -i fox.y4m fox.mp4
 Add `--upscale realesr-animevideov3.safetensors` to upscale ×4 after the
 decode (convert the official `.pth` with `python3 -I
 scripts/upscale/convert_esrgan.py`; it is loaded tensors-only, without torch).
+
+### Causal (long) videos
+
+`generate --causal` rolls out 3-latent-frame blocks over a rolling K/V cache,
+so a clip of any length streams out as it is generated. It needs a
+**causally-trained** checkpoint — the dense FastVideo DMD weights from `task
+weights` were never trained for causal attention, and a causal run on them
+degenerates to noise, then black, while still returning 0. Convert the right
+checkpoint first (no torch needed):
+
+```bash
+huggingface-cli download gdhe17/Self-Forcing checkpoints/self_forcing_dmd.pt --local-dir .
+python3 -I scripts/convert_self_forcing.py self_forcing_dmd.pt self-forcing.safetensors
+./target/release/fastwan generate --transformer self-forcing.safetensors --tae fastwan/taew2_1.safetensors \
+    --prompt "A red fox trots through fresh snow at dawn; snow crunches under its paws." \
+    --text-encoder fastwan/text_encoder --tokenizer fastwan/tokenizer/tokenizer.json \
+    --width 832 --height 480 --frames 161 --backend cuda --seed 7 --causal --out fox-causal.y4m
+ffmpeg -i fox-causal.y4m fox-causal.mp4
+```
+
+`--memory window` (the default) is Self-Forcing; `--memory memrope` is History
+Forcing's MemRoPE memory and wants its own checkpoint instead:
+`xzxxntxdy/History-Forcing` `dmd/model.pt`, converted the same way.
+`task clip:causal MEMORY=memrope TRANSFORMER=path/to/self-forcing.safetensors`
+runs the same rollout from the Taskfile. If `--causal` prints a warning about
+the stock dense transformer, stop: the video it produces will not be coherent.
 
 ### Wan2.1-T2V-14B in four steps (LongLive-Plug)
 

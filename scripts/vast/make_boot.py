@@ -6,7 +6,7 @@ The bootstrap installs curl / Vulkan / X11-GL libs / ffmpeg, pulls the
 FastWan 2.1 1.3B tree and taew2_1 from the `fv-weights` bucket with presigned
 URLs (R2 egress is free; Vast bills the download per GB; with weights-rs's static
 `weights` CLI (its GitHub release, or a build uploaded to `<run>/bin/weights`) it
-is one ranged, parallel, resumable transfer, otherwise one curl per file),
+is one ranged, parallel, resumable transfer, falling back to one curl per file),
 fetches the fastwan
 binary from `<run>/BIN_KEY`, then runs `<run>/cmd/N.sh` for N = 1..40 as they
 appear, uploading `<run>/out/N.log` after each. The X11/GL libraries matter:
@@ -51,9 +51,11 @@ L = ["#!/bin/bash", "set -u", "LOG=/root/boot.log", "exec >>$LOG 2>&1",
      "T0=$(date +%s)", "cat > /root/files.txt <<'EOF2'"]
 L += [f"{u} {z} {p}" for u, z, p in files]
 L += ["EOF2",
-      (f"curl -sfL -o /w/weights {shlex.quote(wbin_url)} && chmod +x /w/weights && "
-       "{ /w/weights plan /root/files.txt -j 32 --progress 30 || echo 'FAILED weights plan'; } || " if wbin_url else "")
-      + "awk '{print $1, $3}' /root/files.txt | xargs -P 8 -n 2 sh -c 'curl -sf --retry 5 -o \"$1\" \"$0\" || echo \"FAILED $1\"'",
+      # Any failure of the CLI falls back to curl per file, skipping files already at their size.
+      (f"{{ curl -sfL -o /w/weights {shlex.quote(wbin_url)} && chmod +x /w/weights && "
+       "{ /w/weights plan /root/files.txt -j 32 --progress 30 || { echo 'FAILED weights plan: curl per file'; false; }; }; } || " if wbin_url else "")
+      + "xargs -P 8 -n 3 sh -c '[ \"$(stat -c %s \"$2\" 2>/dev/null)\" = \"$1\" ] || "
+        "{ mkdir -p \"$(dirname \"$2\")\" && curl -sf --retry 5 -o \"$2\" \"$0\"; } || echo \"FAILED $2\"' < /root/files.txt",
       'echo "weights $(du -sh /w/fastwan | cut -f1) in $(( $(date +%s) - T0 ))s"',
       f"curl -sf -o /w/fastwan-bin {shlex.quote(get(B, run + '/' + sys.argv[1]))} && chmod +x /w/fastwan-bin",
       'up $LOG "$LOGPUT"', "echo READY",

@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 mod gallery;
 mod serve;
 mod upscale;
+mod worker;
 
 #[derive(Parser)]
 #[command(
@@ -253,9 +254,14 @@ enum Cmd {
         /// the GPU; about the same cost, a quarter of the pixels).
         #[arg(long, default_value_t = 4, value_parser = clap::value_parser!(u8).range(2..=4))]
         upscale_x: u8,
-        /// Causal rollout (a Self-Forcing checkpoint: scripts/convert_self_forcing.py):
-        /// 3-latent-frame blocks over a rolling K/V cache, any --frames, streamed
-        /// to --out as each block decodes.
+        /// Causal rollout: 3-latent-frame blocks over a rolling K/V cache, any
+        /// --frames, streamed to --out as each block decodes. Needs a
+        /// causally-trained checkpoint as --transformer (NOT the dense FastVideo
+        /// DMD weights: never trained for causal attention, the rollout
+        /// degenerates to noise, then black, while returning 0). Window:
+        /// gdhe17/Self-Forcing checkpoints/self_forcing_dmd.pt; memrope:
+        /// xzxxntxdy/History-Forcing dmd/model.pt; convert either with
+        /// `python3 -I scripts/convert_self_forcing.py <model.pt> <out.safetensors>`.
         #[arg(long, default_value_t = false)]
         causal: bool,
         /// Causal: latent frames the K/V cache holds (sink and block included).
@@ -265,9 +271,9 @@ enum Cmd {
         #[arg(long, default_value_t = 3)]
         sink_frames: usize,
         /// Causal: what the full cache keeps. `memrope` is History Forcing's
-        /// memory (its checkpoint: scripts/convert_self_forcing.py on
-        /// dmd/model.pt): 2 EMA frames after the sink, unrotated keys
-        /// rotated at their slot (block-relative RoPE).
+        /// memory (its checkpoint: xzxxntxdy/History-Forcing dmd/model.pt,
+        /// converted with scripts/convert_self_forcing.py): 2 EMA frames after
+        /// the sink, unrotated keys rotated at their slot (block-relative RoPE).
         #[arg(long, value_enum, default_value_t = CausalMemory::Window)]
         memory: CausalMemory,
         /// A LoRA adapter on the block linears, kept as an unmerged branch:
@@ -280,6 +286,16 @@ enum Cmd {
         /// steps for its Wan2.1-T2V-14B few-step LoRA (shift 5, no CFG).
         #[arg(long, value_enum, default_value_t = ScheduleKind::Fastwan)]
         schedule: ScheduleKind,
+    },
+    /// RunPod serverless worker: take jobs (`{"args": [...], "uploads": {...}}`),
+    /// run `fastwan <args>` for each, PUT the named outputs, post the result.
+    Worker {
+        /// Run this one job (a JSON file: the job's input) without RunPod.
+        #[arg(long)]
+        test_input: Option<PathBuf>,
+        /// Where each job gets its own working directory.
+        #[arg(long, default_value = "/tmp/fastwan-jobs")]
+        work_dir: PathBuf,
     },
 }
 
@@ -624,6 +640,10 @@ fn main() -> Result<()> {
                 schedule,
             )?)
         }
+        Cmd::Worker {
+            test_input,
+            work_dir,
+        } => worker::run(test_input, work_dir)?,
     }
     Ok(())
 }
@@ -907,6 +927,32 @@ fn generate_causal<B: Backend>(
     let cfg = WanConfig::fastwan_1_3b();
     let tcfg = TaeConfig::from_file_name(&tae.to_string_lossy()).unwrap_or_else(TaeConfig::taew2_1);
     println!("{}", be.name());
+    // The stock FastVideo download is a directory holding
+    // `diffusion_pytorch_model.safetensors`: the dense DMD weights, never
+    // trained for causal attention. A causal rollout on them degenerates
+    // (noise, then black) while still returning 0, so say so loudly. This
+    // stays a warning, not an error: a converted causal checkpoint can
+    // legitimately live in a directory too, and a researcher may want the
+    // degraded output on purpose.
+    let dense_download = (transformer.is_dir()
+        && transformer
+            .join("diffusion_pytorch_model.safetensors")
+            .exists())
+        || transformer
+            .file_name()
+            .is_some_and(|n| n == "diffusion_pytorch_model.safetensors");
+    if dense_download {
+        eprintln!(
+            "WARNING: --causal is running on the stock FastVideo dense DMD transformer \
+            (diffusion_pytorch_model.safetensors). Those weights were never trained for \
+            causal attention: the rollout degenerates to noise, then black, while still \
+            returning 0. Use a causally-trained checkpoint instead -- convert \
+            gdhe17/Self-Forcing checkpoints/self_forcing_dmd.pt (window) or \
+            xzxxntxdy/History-Forcing dmd/model.pt (memrope) with \
+            `python3 -I scripts/convert_self_forcing.py <model.pt> <out.safetensors>` \
+            and pass the output as --transformer."
+        );
+    }
     let t0 = std::time::Instant::now();
     let wsrc = SafetensorsDir::open(transformer)?;
     let miss = missing(&wsrc, &wan_manifest(&cfg));
