@@ -1,0 +1,152 @@
+# Generate a real clip on the Metal backend (GitHub-hosted macOS, f16 weights from R2)
+#
+# workflow_dispatch only. The DiT weights come from the public R2 bucket
+# `fastwan-public` via its custom domain https://weights.fastwan.dev/v1
+# (see `v1/manifest.json` there for the canonical file list and sizes).
+# No secret is involved: the bucket is publicly readable.
+#
+# Disk math (GitHub-hosted macOS runners have only a 14 GB SSD, standard
+# AND larger): f16 DiT 2.98 GB + TAEHV 22 MB + latent 270 KB + the release
+# build fit, with `df -h` steps so a space failure is diagnosable. The
+# full 28 GB FastWan model does NOT fit here; the 1.3B weights do.
+#
+# There is deliberately no `steps` input: the DMD schedule is fixed by
+# the model (3 steps [1000, 757, 522], `DmdSchedule::fastwan_1_3b()`),
+# there is no `--steps` CLI flag. Likewise no `--profile tiny` here:
+# tiny rejects non-Q4 `--weights`, and this workflow runs the f16
+# weights, so it uses the standard profile at the tiny geometry
+# (480x272, --frames, default 33).
+name: metal-generate
+
+on:
+  workflow_dispatch:
+    inputs:
+      latent:
+        description: "Gallery latent filename under v1/gallery/ (precomputed prompt embeddings)"
+        required: false
+        default: "01-a-red-fox-trots-through-fresh-snow-in-a.safetensors"
+        type: string
+      frames:
+        description: "Frames to generate (480x272)"
+        required: false
+        default: "33"
+        type: string
+      weights:
+        description: "DiT weights variant"
+        required: false
+        default: "f16"
+        type: choice
+        options:
+          - f16
+          - i8
+          - f4
+
+concurrency:
+  group: metal-generate-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      WEIGHTS_BASE: https://weights.fastwan.dev/v1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Disk before
+        run: df -h
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Resolve weights variant
+        id: weights
+        run: |
+          case "${{ inputs.weights }}" in
+            f16) file=fastwan-1.3b-f16.safetensors; bytes=2979733280; quant=native ;;
+            i8)  file=fastwan-1.3b-i8.safetensors;  bytes=1562717184; quant=int8 ;;
+            f4)  file=fastwan-1.3b-f4.safetensors;  bytes=877080928;  quant=int4-hqq-g64 ;;
+          esac
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+          echo "bytes=$bytes" >> "$GITHUB_OUTPUT"
+          echo "quant=$quant" >> "$GITHUB_OUTPUT"
+
+      - name: Cache weights
+        uses: actions/cache@v4
+        id: weights-cache
+        with:
+          path: weights/${{ steps.weights.outputs.file }}
+          # ~3 GB for f16, under the 10 GB/repo cache cap.
+          key: metal-weights-${{ steps.weights.outputs.file }}-v1
+
+      - name: Download weights + TAEHV + latent
+        run: |
+          set -euo pipefail
+          mkdir -p weights gallery
+          FILE="${{ steps.weights.outputs.file }}"
+          BYTES="${{ steps.weights.outputs.bytes }}"
+          if [ -f "weights/$FILE" ] && [ "$(stat -f%z "weights/$FILE")" = "$BYTES" ]; then
+            echo "weights cache hit: $FILE ($BYTES bytes)"
+          else
+            echo "downloading $FILE ($BYTES bytes)"
+            curl -fL --retry 3 --retry-delay 5 \
+              "$WEIGHTS_BASE/$FILE" -o "weights/$FILE"
+            [ "$(stat -f%z "weights/$FILE")" = "$BYTES" ] \
+              || { echo "size mismatch for $FILE"; exit 1; }
+          fi
+          curl -fL --retry 3 --retry-delay 5 \
+            "$WEIGHTS_BASE/taew2_1.safetensors" -o weights/taew2_1.safetensors
+          [ "$(stat -f%z weights/taew2_1.safetensors)" = "22642902" ] \
+            || { echo "size mismatch for taew2_1.safetensors"; exit 1; }
+          curl -fL --retry 3 --retry-delay 5 \
+            "$WEIGHTS_BASE/gallery/${{ inputs.latent }}" -o "gallery/${{ inputs.latent }}"
+          [ -s "gallery/${{ inputs.latent }}" ] \
+            || { echo "empty latent file"; exit 1; }
+
+      - name: Disk after download
+        run: |
+          df -h
+          du -sh weights gallery
+
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build with Metal
+        run: cargo build --release --features metal
+
+      - name: Disk after build
+        run: df -h
+
+      - name: Generate (Metal)
+        run: |
+          ./target/release/fastwan generate --backend metal \
+            --weights "${{ steps.weights.outputs.quant }}" \
+            --transformer "weights/${{ steps.weights.outputs.file }}" \
+            --tae weights/taew2_1.safetensors \
+            --embeds "gallery/${{ inputs.latent }}" \
+            --width 480 --height 272 --frames "${{ inputs.frames }}" \
+            --out out.y4m
+
+      - name: Convert to mp4
+        run: |
+          if command -v ffmpeg >/dev/null; then
+            ffmpeg -y -i out.y4m -c:v libx264 -pix_fmt yuv420p out.mp4
+            ls -l out.y4m out.mp4
+          else
+            echo "ffmpeg not on runner; uploading y4m only"
+            ls -l out.y4m
+          fi
+
+      - name: Upload clip
+        uses: actions/upload-artifact@v4
+        with:
+          name: metal-clip-${{ github.run_number }}-${{ inputs.weights }}-${{ inputs.frames }}f
+          path: |
+            out.y4m
+            out.mp4
+          if-no-files-found: error
+          retention-days: 30
