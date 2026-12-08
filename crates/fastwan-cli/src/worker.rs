@@ -374,10 +374,9 @@ pub fn run_job(id: &str, input: &Value, work_root: &Path) -> Value {
                             .ok_or_else(|| anyhow!("input.stage holds only paths"))
                     })
                     .collect::<Result<_>>()?;
-                let from = std::env::var("FASTWAN_STAGE_FROM")
-                    .unwrap_or_else(|_| "/runpod-volume".into());
-                let to =
-                    std::env::var("FASTWAN_STAGE_TO").unwrap_or_else(|_| "/stage".into());
+                let from =
+                    std::env::var("FASTWAN_STAGE_FROM").unwrap_or_else(|_| "/runpod-volume".into());
+                let to = std::env::var("FASTWAN_STAGE_TO").unwrap_or_else(|_| "/stage".into());
                 Some(stage(&paths, Path::new(&from), Path::new(&to))?)
             }
             _ => bail!("input.stage: a list of paths under the stage root"),

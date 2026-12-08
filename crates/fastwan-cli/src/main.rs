@@ -296,7 +296,7 @@ enum Cmd {
         /// Where each job gets its own working directory.
         #[arg(long, default_value = "/tmp/fastwan-jobs")]
         work_dir: PathBuf,
-    }
+    },
 }
 
 /// `generate --schedule`.
