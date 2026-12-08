@@ -19,6 +19,11 @@
 name: metal-generate
 
 on:
+  # TEMPORARY (verification only): GitHub only registers workflow_dispatch
+  # workflows that exist on the default branch, so a dispatch-only file on
+  # a feature branch 404s. This trigger lets PR #16 run the branch's copy
+  # once; it is removed before merge, leaving workflow_dispatch only.
+  pull_request:
   workflow_dispatch:
     inputs:
       latent:
@@ -54,6 +59,11 @@ jobs:
     timeout-minutes: 120
     env:
       WEIGHTS_BASE: https://weights.fastwan.dev/v1
+      # Dispatch inputs, with defaults for the temporary pull_request run
+      # (where inputs.* is empty). Dispatch passes the same defaults.
+      LATENT: ${{ inputs.latent || '01-a-red-fox-trots-through-fresh-snow-in-a.safetensors' }}
+      FRAMES: ${{ inputs.frames || '33' }}
+      WEIGHTS: ${{ inputs.weights || 'f16' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -66,7 +76,7 @@ jobs:
       - name: Resolve weights variant
         id: weights
         run: |
-          case "${{ inputs.weights }}" in
+          case "$WEIGHTS" in
             f16) file=fastwan-1.3b-f16.safetensors; bytes=2979733280; quant=native ;;
             i8)  file=fastwan-1.3b-i8.safetensors;  bytes=1562717184; quant=int8 ;;
             f4)  file=fastwan-1.3b-f4.safetensors;  bytes=877080928;  quant=int4-hqq-g64 ;;
@@ -103,8 +113,8 @@ jobs:
           [ "$(stat -f%z weights/taew2_1.safetensors)" = "22642902" ] \
             || { echo "size mismatch for taew2_1.safetensors"; exit 1; }
           curl -fL --retry 3 --retry-delay 5 \
-            "$WEIGHTS_BASE/gallery/${{ inputs.latent }}" -o "gallery/${{ inputs.latent }}"
-          [ -s "gallery/${{ inputs.latent }}" ] \
+            "$WEIGHTS_BASE/gallery/$LATENT" -o "gallery/$LATENT"
+          [ -s "gallery/$LATENT" ] \
             || { echo "empty latent file"; exit 1; }
 
       - name: Disk after download
@@ -127,8 +137,8 @@ jobs:
             --weights "${{ steps.weights.outputs.quant }}" \
             --transformer "weights/${{ steps.weights.outputs.file }}" \
             --tae weights/taew2_1.safetensors \
-            --embeds "gallery/${{ inputs.latent }}" \
-            --width 480 --height 272 --frames "${{ inputs.frames }}" \
+            --embeds "gallery/$LATENT" \
+            --width 480 --height 272 --frames "$FRAMES" \
             --out out.y4m
 
       - name: Convert to mp4
@@ -144,7 +154,7 @@ jobs:
       - name: Upload clip
         uses: actions/upload-artifact@v4
         with:
-          name: metal-clip-${{ github.run_number }}-${{ inputs.weights }}-${{ inputs.frames }}f
+          name: metal-clip-${{ github.run_number }}-${{ env.WEIGHTS }}-${{ env.FRAMES }}f
           path: |
             out.y4m
             out.mp4
