@@ -19,11 +19,6 @@
 name: metal-generate
 
 on:
-  # TEMPORARY (verification only): GitHub only registers workflow_dispatch
-  # workflows that exist on the default branch, so a dispatch-only file on
-  # a feature branch 404s. This trigger lets PR #16 run the branch's copy
-  # once; it is removed before merge, leaving workflow_dispatch only.
-  pull_request:
   workflow_dispatch:
     inputs:
       latent:
