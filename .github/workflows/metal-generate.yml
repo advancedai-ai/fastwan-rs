@@ -50,7 +50,9 @@ permissions:
 
 jobs:
   generate:
-    runs-on: macos-15
+    # WarpBuild: 270 GB SSD gives headroom for weights + build (billed per minute).
+    # Do NOT dispatch until the WarpBuild GitHub App is installed on the account.
+    runs-on: warp-macos-15-arm64-12x
     timeout-minutes: 120
     env:
       WEIGHTS_BASE: https://weights.fastwan.dev/v1
