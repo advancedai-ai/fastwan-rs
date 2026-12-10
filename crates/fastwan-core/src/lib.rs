@@ -18,7 +18,7 @@ pub mod timestep;
 pub mod vsa;
 pub mod weights;
 
-pub use backend::{Act, Backend, ConvEpilogue, NormKind};
+pub use backend::{Act, Backend, ConvEpilogue, Mark, NormKind};
 pub use config::{TaeConfig, WanConfig};
 pub use geometry::Geometry;
 pub use schedule::DmdSchedule;

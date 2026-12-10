@@ -12,6 +12,18 @@
 //! Aliasing rule: an output buffer never aliases an input, except the
 //! arguments documented as *in place*.
 
+/// A point in a backend's queue ([`Backend::mark`]).
+pub trait Mark: Send + Sync {
+    /// Whether everything queued before the mark has finished (never blocks).
+    fn done(&self) -> bool;
+    /// Block until [`Mark::done`].
+    fn wait(&self);
+    /// Device seconds from `earlier` to this mark, both done; `None` when
+    /// `earlier` is not this backend's.
+    fn secs_since(&self, earlier: &dyn Mark) -> Option<f64>;
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
 /// Epilogue activation of [`Backend::linear`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Act {
@@ -219,6 +231,12 @@ pub trait Backend {
     fn weight_fp8(&self, q: &crate::quant::F8) -> Self::Weight;
     /// Wait for queued work (timing only; downloads synchronise themselves).
     fn sync(&self);
+    /// A marker after the work queued so far, for timing steps without a
+    /// [`Backend::sync`] per step (fastvideo-rs's lazy step events). `None`
+    /// (the default): the caller syncs and times on the host.
+    fn mark(&self) -> Option<Box<dyn Mark>> {
+        None
+    }
 
     /// Per-kernel GPU time since the last [`Backend::profile_reset`], when the
     /// backend was built with profiling on (`FASTWAN_PROFILE=1` on WebGPU).

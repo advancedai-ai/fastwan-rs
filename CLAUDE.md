@@ -130,6 +130,21 @@ State and invariants only; the reasoning is in `docs/design.md`.
   dense stays clean, so auto picks dense there
   (`docs/runs/2026-11-14-vast-4090-short-clips-vsa`). The VSA
   CPU path is fastvideo-rs's host oracle; keep GPU kernels checked against it.
+- No host wait in the step loop (fastvideo-rs's lazy step events and
+  device-residency rule, its `docs/perf/h3-denoise-graphs.md` / ADR-0003):
+  CUDA `upload` / `upload_table` / `write` go through a pinned ring
+  (`UploadRing`, 128 MB, sources ≤ 32 MB; `FASTWAN_CUDA_NO_PIN=1` restores
+  the pageable copy + stream sync each), and the DMD loop records an event
+  per step (`Backend::mark`, `clock::StepClock`) instead of a sync, so the
+  next step's host noise draw (~42 ms for 81 frames on a 4-core host) runs
+  under the device's forward. `FASTWAN_STEP_SYNC=1` restores the sync per
+  step. On an RTX PRO 6000 Server Edition (256-core host): byte-identical
+  with and without both switches, and no faster (denoise 1.58 s either
+  way): that host never made the GPU wait. CUDA `check` 70 / 70
+  (`docs/runs/2026-12-10-runpod-pro6000-lazy-steps`). `causal.rs` packs
+  cache prefixes with `kv_store` (all heads in one call; CUDA does it as
+  one `cuMemcpy2DAsync`), never a copy per head: `--causal` 237 frames
+  11.5 → 11.36 s, byte-identical (`docs/runs/2026-12-10-runpod-pro6000-round2`).
 - Rentals: `scripts/vast/` (no SSH; R2 command channel). Arm a destroy timer
   at rent time, `timeout` every command, run the decisive work first.
   The boot pulls the weights with weights-rs's `weights plan -j 32` (its

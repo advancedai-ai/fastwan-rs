@@ -415,9 +415,7 @@ impl<B: Backend> KvCache<B> {
             let v = if in_place {
                 &self.v[li]
             } else {
-                for h in 0..heads {
-                    be.copy(&self.v[li], h * stride * hd, pv, h * rows * hd, rows * hd);
-                }
+                be.kv_store(&self.v[li], stride, 0, rows, heads, hd, pv, 0, rows, false);
                 pv
             };
             be.attention_kv(q, pk, v, heads, n, rows, kstride, hd, false, out);
@@ -443,12 +441,11 @@ impl<B: Backend> KvCache<B> {
         } else {
             // Pack the prefix so each head is contiguous (f32 caches only).
             let (pk, pv) = self.pack.as_ref().expect("a packing cache");
-            let len = valid * tpf * hd;
-            for h in 0..heads {
-                be.copy(&self.k[li], h * stride * hd, pk, h * len, len);
-                be.copy(&self.v[li], h * stride * hd, pv, h * len, len);
-            }
-            be.attention(q, pk, pv, heads, n, valid * tpf, hd, out);
+            // One store per cache (f32 caches only, so `half` is false).
+            let rows = valid * tpf;
+            be.kv_store(&self.k[li], stride, 0, rows, heads, hd, pk, 0, rows, false);
+            be.kv_store(&self.v[li], stride, 0, rows, heads, hd, pv, 0, rows, false);
+            be.attention(q, pk, pv, heads, n, rows, hd, out);
         }
     }
 }

@@ -1,6 +1,6 @@
 //! Prompt embeddings → DMD denoise → TAEHV decode → RGB frames.
 
-use crate::{dit::WanDit, taehv::TaeHv};
+use crate::{clock::StepClock, dit::WanDit, taehv::TaeHv};
 use fastwan_core::{Result, backend::Backend, geometry::Geometry, rng::Rng, schedule::DmdSchedule};
 use std::time::Instant;
 
@@ -107,22 +107,29 @@ impl<B: Backend> Pipeline<B> {
         let x = be.upload(&rng.normal(n));
         let v = be.alloc(n);
         let noise = be.alloc(n);
+        // No sync per step: the host draws the next step's noise while the
+        // device runs this one (`clock::StepClock`).
+        let mut clock = StepClock::start(be);
+        let mut report = |done: Vec<(usize, f64)>, t: &mut Timings| {
+            for (index, secs) in done {
+                t.steps_s.push(secs);
+                on(Event::Step {
+                    index,
+                    total: mods.len(),
+                    secs,
+                });
+            }
+        };
         for (i, m) in mods.iter().enumerate() {
-            let t0 = Instant::now();
             self.dit.forward(be, &ws, &x, m, &prompt, &v);
             let (st, sn, renoise) = self.schedule.step_args(i);
             if renoise {
                 be.write(&noise, &rng.normal(n));
             }
             be.dmd_step(&x, &v, renoise.then_some(&noise), st, sn, n);
-            be.sync();
-            t.steps_s.push(t0.elapsed().as_secs_f64());
-            on(Event::Step {
-                index: i,
-                total: mods.len(),
-                secs: t0.elapsed().as_secs_f64(),
-            });
+            report(clock.step(be), t);
         }
+        report(clock.finish(), t);
         Ok(be.download(&x))
     }
 
