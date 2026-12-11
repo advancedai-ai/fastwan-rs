@@ -1,4 +1,4 @@
-//! `fastwan`: plan, check, bench and generate FastWan on CPU, WebGPU or CUDA.
+//! `fastwan`: plan, check, bench and generate FastWan on CPU, WebGPU, CUDA or Metal.
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -27,7 +27,7 @@ mod worker;
 #[command(
     name = "fastwan",
     version,
-    about = "FastWan text-to-video on CPU, WebGPU or CUDA"
+    about = "FastWan text-to-video on CPU, WebGPU, CUDA or Metal"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -36,11 +36,25 @@ struct Cli {
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
 enum BackendKind {
-    /// CUDA when built in and a device is present, else WebGPU (Vulkan/DX12/Metal: NVIDIA, AMD, Intel, Apple).
+    /// Metal on macOS when built in and a device is present, else CUDA when
+    /// built in and a device is present, else WebGPU (Vulkan/DX12/Metal: NVIDIA, AMD, Intel, Apple).
     Auto,
     Cpu,
     Wgpu,
     Cuda,
+    /// Native Metal (Apple Silicon Macs only; needs `--features metal`).
+    Metal,
+}
+
+/// Deployment profile. `standard` is the existing behaviour, unchanged.
+/// `tiny` is the stripped 2 GiB profile (`fastwan_core::tiny`): Q4 HQQ
+/// weights only, dense path only, precomputed embeddings only, tiny
+/// defaults (480×272, 33 frames). It rejects anything that would break
+/// the budget instead of silently running a bigger job.
+#[derive(Clone, Copy, ValueEnum, PartialEq, Debug)]
+enum Profile {
+    Standard,
+    Tiny,
 }
 
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
@@ -60,11 +74,15 @@ struct AttnArgs {
     #[arg(long, default_value_t = fastwan_core::vsa::DEFAULT_SPARSITY)]
     vsa_sparsity: f64,
     /// DiT block weights on the device: `native` (bf16 / f16), `int8`
-    /// (weight-only, per-128-column scales: half the memory), `int4…`, or
+    /// (weight-only, per-128-column scales: half the memory), `int4…`,
     /// `fp8` (E4M3 weights and activations, W8A8: FP8 tensor-core GEMMs on
-    /// CUDA sm_89+; the same arithmetic in bf16 / f32 elsewhere). Opt-in.
-    #[arg(long, default_value = "native")]
-    weights: fastwan_core::quant::WeightQuant,
+    /// CUDA sm_89+; the same arithmetic in bf16 / f32 elsewhere; opt-in) or
+    /// `simB…` (a sub-4-bit quality experiment).
+    /// No default here on purpose: `weights()` below resolves it, so
+    /// `--profile tiny` implies Q4 HQQ g64 when `--weights` is absent,
+    /// while an EXPLICITLY non-Q4 `--weights` is still loudly rejected.
+    #[arg(long)]
+    weights: Option<fastwan_core::quant::WeightQuant>,
 }
 
 impl AttnArgs {
@@ -76,6 +94,16 @@ impl AttnArgs {
                 sparsity: self.vsa_sparsity,
             }),
         }
+    }
+
+    /// DiT block weights: `--weights` when given, else the tiny default
+    /// (Q4 HQQ g64) under `--profile tiny`, else native.
+    fn weights(&self, tiny: bool) -> fastwan_core::quant::WeightQuant {
+        self.weights.unwrap_or(if tiny {
+            fastwan_core::tiny::tiny_quant()
+        } else {
+            fastwan_core::quant::WeightQuant::Native
+        })
     }
 }
 
@@ -115,6 +143,9 @@ enum Cmd {
         max_binding_mib: Option<u64>,
         #[arg(long, value_enum, default_value_t = BackendKind::Cuda)]
         backend: BackendKind,
+        /// `tiny` prints the tiny profile's exact Q4 budget instead.
+        #[arg(long, value_enum, default_value_t = Profile::Standard)]
+        profile: Profile,
     },
     /// Every op and the tiny model against the CPU reference.
     Check {
@@ -176,6 +207,37 @@ enum Cmd {
         /// (`realesr-animevideov3.safetensors`).
         #[arg(long)]
         upscaler: Option<PathBuf>,
+        /// Tiny server profile: Q4 DiT, dense only, tiny size caps, the
+        /// latents endpoint as the primary output. See docs/tiny.md.
+        #[arg(long, value_enum, default_value_t = Profile::Standard)]
+        profile: Profile,
+        /// UMT5 precision for the tiny server: which `text_encoder_*`
+        /// directory to open (`q8` = `text_encoder_q8/`, `q4` =
+        /// `text_encoder_q4/`). Tiny defaults to `fp16` (unquantized);
+        /// `q8`/`q4` are unshipped — no quantised encoder exists yet,
+        /// see docs/tiny.md. Missing quantized weights are a loud error.
+        #[arg(long, value_enum)]
+        text_quant: Option<serve::TextQuant>,
+        /// On-disk embedding cache (a gallery directory): prompts encoded
+        /// once are reused from here on later requests, and fresh encodes
+        /// are persisted here. Tiny only.
+        #[arg(long)]
+        embed_cache: Option<PathBuf>,
+        /// Warm the text encoder at startup: page the UMT5 weights in and
+        /// run a first encode, so the first real prompt is warm (~2 s)
+        /// instead of cold (~60 s). Tiny warms by default; standard does
+        /// not. No-op (with a log line) on gallery/synthetic engines.
+        #[arg(long, default_value_t = false)]
+        warm_encoder: bool,
+        /// Prompts to pre-encode at startup (repeatable; implies
+        /// --warm-encoder). Each lands in the embedding cache. A bad
+        /// prompt is skipped with a warning, never a startup failure.
+        #[arg(long = "warm-prompt")]
+        warm_prompt: Vec<String>,
+        /// Skip the startup encoder warm-up (tiny's default). Conflicts
+        /// with --warm-encoder / --warm-prompt.
+        #[arg(long, default_value_t = false, conflicts_with_all = ["warm_encoder", "warm_prompt"])]
+        no_warm_encoder: bool,
     },
     /// Write a quantized copy of the DiT: block linears as int8 / 4-bit codes,
     /// everything else f16 (the browser download format; see
@@ -224,8 +286,10 @@ enum Cmd {
         /// safetensors holding `prompt_embeds` `[L, 4096]` (scripts/encode_prompt.py).
         #[arg(long, required_unless_present = "prompt")]
         embeds: Option<PathBuf>,
-        /// Encode this prompt with the native UMT5 (needs --text-encoder and --tokenizer).
-        #[arg(long, requires_all = ["text_encoder", "tokenizer"])]
+        /// Encode this prompt with the native UMT5 (needs --text-encoder and --tokenizer;
+        /// enforced in code, not by clap, so `--profile tiny` can reject
+        /// --prompt with the tiny error instead of a missing-argument error).
+        #[arg(long)]
         prompt: Option<String>,
         /// The checkpoint's `text_encoder/` directory.
         #[arg(long)]
@@ -286,6 +350,47 @@ enum Cmd {
         /// steps for its Wan2.1-T2V-14B few-step LoRA (shift 5, no CFG).
         #[arg(long, value_enum, default_value_t = ScheduleKind::Fastwan)]
         schedule: ScheduleKind,
+        /// Tiny generation profile: Q4 HQQ, dense only, precomputed
+        /// embeddings only, 480×272×33 by default. See docs/tiny.md.
+        #[arg(long, value_enum, default_value_t = Profile::Standard)]
+        profile: Profile,
+    },
+    /// Decode a latent file (`fastwan_core::latent`: the tiny server's
+    /// `/api/jobs/<id>/latents` output) to video with the TAEHV decoder
+    /// only — no DiT, no UMT5.
+    DecodeLatents {
+        #[arg(long, value_enum, default_value_t = BackendKind::Auto)]
+        backend: BackendKind,
+        /// `taew2_1.safetensors`.
+        #[arg(long)]
+        tae: PathBuf,
+        /// Latent file (safetensors, `latents` `[16, T, H, W]` f32).
+        #[arg(long)]
+        latents: PathBuf,
+        #[arg(long, default_value = "out.y4m")]
+        out: PathBuf,
+        /// Latent frames per decode chunk (1 = smallest peak, the default).
+        #[arg(long, default_value_t = 1)]
+        tae_chunk: usize,
+    },
+    /// Check a tiny bundle before shipping it: lists exactly what ships
+    /// (Q4 DiT, TAEHV, binary is not checked here, embeddings), verifies
+    /// what must be excluded (UMT5 weights, FP16/Q8 DiT), and prints the
+    /// tiny VRAM budget. Exits non-zero on any failure.
+    TinyCheck {
+        /// The DiT checkpoint: a `fastwan quantize --weights int4-hqq-g64`
+        /// file, or a transformer directory (checked for stored Q4).
+        #[arg(long)]
+        transformer: PathBuf,
+        /// `taew2_1.safetensors`.
+        #[arg(long)]
+        tae: PathBuf,
+        /// One precomputed embeddings file (`prompt_embeds` safetensors).
+        #[arg(long)]
+        embeds: Option<PathBuf>,
+        /// A gallery directory (`gallery.json` + per-prompt safetensors).
+        #[arg(long)]
+        gallery: Option<PathBuf>,
     },
     /// RunPod serverless worker: take jobs (`{"args": [...], "uploads": {...}}`),
     /// run `fastwan <args>` for each, PUT the named outputs, post the result.
@@ -359,6 +464,17 @@ macro_rules! with_backend {
                     bail!("built without CUDA: cargo build --release --features cuda")
                 }
             }
+            BackendKind::Metal => {
+                #[cfg(all(target_os = "macos", feature = "metal"))]
+                {
+                    let $be = fastwan_metal::Metal::new().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    $body
+                }
+                #[cfg(not(all(target_os = "macos", feature = "metal")))]
+                {
+                    bail!("built without Metal: cargo build --release --features metal (macOS only)")
+                }
+            }
         }
     }};
 }
@@ -374,6 +490,10 @@ static ALLOW_SW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 fn resolve(kind: BackendKind) -> BackendKind {
     if kind != BackendKind::Auto {
         return kind;
+    }
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    if fastwan_metal::Metal::available() {
+        return BackendKind::Metal;
     }
     #[cfg(any(feature = "cuda", feature = "cuda-13"))]
     if fastwan_cuda::Cuda::new(0).is_ok() {
@@ -393,7 +513,23 @@ fn main() -> Result<()> {
             vram_gib,
             max_binding_mib,
             backend,
+            profile,
         } => {
+            if profile == Profile::Tiny {
+                // Exact Q4 bytes, not the uniform weight_bytes `plan()`
+                // assumes: the number the tiny profile actually ships.
+                let b = fastwan_core::tiny::budget();
+                print!("{b}");
+                let b16 = fastwan_core::tiny::budget_for(
+                    fastwan_core::tiny::tiny_geometry(),
+                    2,
+                    true,
+                    usize::MAX,
+                );
+                println!("--- bf16 activations (CUDA) ---");
+                print!("{b16}");
+                return Ok(());
+            }
             let act = if backend == BackendKind::Cuda { 2 } else { 4 };
             let mut dev = Device::gib(vram_gib, 2, act);
             if let Some(m) = max_binding_mib {
@@ -421,7 +557,7 @@ fn main() -> Result<()> {
                 layers,
                 decode,
                 attn.get(),
-                attn.weights
+                attn.weights(false)
             )?)
         }
         Cmd::Serve {
@@ -438,17 +574,79 @@ fn main() -> Result<()> {
             tae_chunk,
             allow_origin,
             upscaler,
+            profile,
+            text_quant,
+            embed_cache,
+            warm_encoder,
+            warm_prompt,
+            no_warm_encoder,
         } => {
+            let tiny = profile == Profile::Tiny;
+            // Startup warm-up policy: --no-warm-encoder skips it outright;
+            // --warm-encoder / --warm-prompt force it in both profiles
+            // (an empty list means the default prompt); otherwise tiny
+            // warms by default and standard does not.
+            let warm = if no_warm_encoder {
+                serve::Warm::Off
+            } else if warm_encoder || !warm_prompt.is_empty() {
+                serve::Warm::Prompts(warm_prompt)
+            } else {
+                serve::Warm::Auto
+            };
+            // --profile tiny implies Q4 when --weights is absent; an
+            // explicit non-Q4 --weights is still rejected below.
+            let w = attn.weights(tiny);
+            if tiny {
+                if w != fastwan_core::tiny::tiny_quant() {
+                    bail!(
+                        "serve --profile tiny needs --weights int4-hqq-g64, got {} (make one with: fastwan quantize --transformer <dir> --weights int4-hqq-g64 --out <file>)",
+                        w
+                    );
+                }
+                if matches!(attn.get(), Some(fastwan_model::Attention::Vsa { .. })) {
+                    bail!("serve --profile tiny is dense only: --attention vsa is rejected");
+                }
+                if upscaler.is_some() {
+                    bail!("serve --profile tiny has no upscaler: drop --upscaler");
+                }
+                if synthetic && gallery.is_none() && embed_cache.is_none() {
+                    // Synthetic tiny is fine on its own; nothing to check.
+                }
+            }
             let weights = if synthetic {
                 serve::Weights::Synthetic { gallery }
             } else {
                 let d = model_dir.expect("clap requires --model-dir");
+                // Tiny server text precision: q8/q4 would open the sibling
+                // `text_encoder_q8/` / `text_encoder_q4/` directory;
+                // fp16 opens `text_encoder/` as usual. A missing quantized
+                // directory is a loud error here, not a silent FP16 fallback.
+                // Shipped default is unquantized FP16 in both profiles:
+                // no quantised UMT5 encoder exists (Pruna HQQ rejects
+                // encoder-only UMT5; see docs/tiny.md). An explicit
+                // --text-quant q8/q4 still fails loudly below if the
+                // directory is missing — never a silent FP16 fallback.
+                let tq = text_quant.unwrap_or(serve::TextQuant::Fp16);
+                let text_encoder_dir = match (tiny, tq.dir_suffix()) {
+                    (_, Some(suffix)) => {
+                        let p = d.join(format!("text_encoder_{suffix}"));
+                        if !p.is_dir() {
+                            bail!(
+                                "quantised text encoder not found: {} (q{} encoders are not shipped in this release — the Pruna HQQ route is dead, see docs/tiny.md; drop --text-quant for FP16, the shipped default)",
+                                p.display(),
+                                if tq == serve::TextQuant::Q8 { 8 } else { 4 }
+                            );
+                        }
+                        p
+                    }
+                    _ => d.join("text_encoder"),
+                };
                 serve::Weights::Real {
                     transformer: transformer.unwrap_or_else(|| d.join("transformer")),
                     text: match gallery {
                         Some(g) => serve::TextSource::Gallery(g),
                         None => serve::TextSource::Umt5 {
-                            text_encoder: d.join("text_encoder"),
+                            text_encoder: text_encoder_dir,
                             tokenizer: d.join("tokenizer").join("tokenizer.json"),
                         },
                     },
@@ -458,13 +656,25 @@ fn main() -> Result<()> {
             let settings = serve::Settings {
                 addr,
                 weights,
-                max_pixels,
-                max_frames,
-                tae_chunk,
+                max_pixels: if tiny {
+                    max_pixels.min(fastwan_core::tiny::TINY_WIDTH * fastwan_core::tiny::TINY_HEIGHT)
+                } else {
+                    max_pixels
+                },
+                max_frames: if tiny {
+                    max_frames.min(fastwan_core::tiny::TINY_FRAMES)
+                } else {
+                    max_frames
+                },
+                tae_chunk: if tiny { 1 } else { tae_chunk },
                 allow_origin,
                 attention: attn.get(),
-                quant: attn.weights,
+                quant: w,
                 upscaler,
+                tiny,
+                embed_cache,
+                text_quant: text_quant.unwrap_or(serve::TextQuant::Fp16),
+                warm,
             };
             serve::serve(settings, move |s, shared, rx| {
                 with_backend!(backend, |be| serve::engine(be, s, shared, rx))
@@ -572,8 +782,38 @@ fn main() -> Result<()> {
             memory,
             adapters,
             schedule,
+            profile,
         } => {
-            let g = shape.geometry()?;
+            let tiny = profile == Profile::Tiny;
+            // --profile tiny implies Q4 when --weights is absent; an
+            // explicit non-Q4 --weights is still rejected by validate().
+            let w = attn.weights(tiny);
+            // Tiny defaults are the 480×272×33 the repo already serves; a
+            // caller who passes the clap defaults (832×480×81) has not
+            // asked for a size, so they get the tiny defaults, and any
+            // other explicit size must still fit the 2 GiB budget.
+            let g = if tiny && shape.width == 832 && shape.height == 480 && shape.frames == 81 {
+                fastwan_core::tiny::tiny_geometry()
+            } else {
+                shape.geometry()?
+            };
+            if tiny {
+                let req = fastwan_core::tiny::TinyRequest {
+                    quant: w,
+                    causal,
+                    vsa: matches!(attn.get(), Some(fastwan_model::Attention::Vsa { .. })),
+                    text_encoder: prompt.is_some() || text_encoder.is_some() || tokenizer.is_some(),
+                    embeds: embeds.is_some(),
+                    upscale: upscale.is_some(),
+                    geometry: g,
+                    act_bytes: if backend == BackendKind::Cuda { 2 } else { 4 },
+                };
+                let b = fastwan_core::tiny::validate(&req).map_err(anyhow::Error::msg)?;
+                eprintln!("tiny profile:\n{b}");
+            }
+            if prompt.is_some() && (text_encoder.is_none() || tokenizer.is_none()) {
+                bail!("--prompt needs --text-encoder <dir> and --tokenizer <tokenizer.json>");
+            }
             let cfg = WanConfig::fastwan_1_3b();
             let e = match (prompt, embeds) {
                 (Some(p), _) => {
@@ -618,7 +858,7 @@ fn main() -> Result<()> {
                     &out,
                     ffn_chunk,
                     ccfg,
-                    attn.weights,
+                    w,
                     upscale.as_deref().map(|p| (p, upscale_x as usize)),
                 ));
             }
@@ -631,15 +871,30 @@ fn main() -> Result<()> {
                 seed,
                 &out,
                 ffn_chunk,
-                tae_chunk,
+                if tiny { 1 } else { tae_chunk },
                 runs,
                 attn.get(),
-                attn.weights,
+                w,
                 upscale.as_deref().map(|p| (p, upscale_x as usize)),
                 &adapters,
                 schedule,
             )?)
         }
+        Cmd::DecodeLatents {
+            backend,
+            tae,
+            latents,
+            out,
+            tae_chunk,
+        } => with_backend!(backend, |be| decode_latents(
+            &be, &tae, &latents, &out, tae_chunk
+        )?),
+        Cmd::TinyCheck {
+            transformer,
+            tae,
+            embeds,
+            gallery,
+        } => tiny_check(&transformer, &tae, embeds.as_deref(), gallery.as_deref())?,
         Cmd::Worker {
             test_input,
             work_dir,
@@ -1125,5 +1380,232 @@ fn write_y4m(path: &Path, v: &Video, fps: u32) -> Result<()> {
         f.write_all(b"FRAME\n")?;
         f.write_all(&planes)?;
     }
+    Ok(())
+}
+
+/// Decode a latent file with the TAEHV decoder only (no DiT, no UMT5).
+fn decode_latents<B: Backend>(
+    be: &B,
+    tae: &Path,
+    latents: &Path,
+    out: &Path,
+    tae_chunk: usize,
+) -> Result<()> {
+    let tcfg = TaeConfig::from_file_name(&tae.to_string_lossy()).unwrap_or_else(TaeConfig::taew2_1);
+    let file = fastwan_core::latent::read_file(latents)?;
+    if tcfg.latent_channels != WanConfig::fastwan_1_3b().in_channels {
+        bail!(
+            "{} decodes {}-channel latents; this latent file is {}-channel (use taew2_1)",
+            tae.display(),
+            tcfg.latent_channels,
+            WanConfig::fastwan_1_3b().in_channels
+        );
+    }
+    println!("{}", be.name());
+    let t0 = std::time::Instant::now();
+    let tsrc = SafetensorsDir::open(tae)?;
+    let miss = missing(&tsrc, &tae_manifest(&tcfg));
+    if !miss.is_empty() {
+        bail!(
+            "{} TAEHV tensors missing from {}, e.g. {:?}",
+            miss.len(),
+            tae.display(),
+            &miss[..miss.len().min(3)]
+        );
+    }
+    let tae = TaeHv::load(be, tcfg, &tsrc)?;
+    let mut t = fastwan_model::Timings::default();
+    let video =
+        Pipeline::<B>::decode_only(be, &tae, &file.latent, &file.geometry, tae_chunk, &mut t);
+    println!(
+        "decode (TAEHV) {:.3}s -> {} frames {}x{} (seed {})",
+        t.decode_s, video.frames, video.width, video.height, file.seed
+    );
+    write_y4m(out, &video, 16)?;
+    println!(
+        "wrote {} ({} frames {}x{})",
+        out.display(),
+        video.frames,
+        video.width,
+        video.height
+    );
+    let _ = t0;
+    Ok(())
+}
+
+/// The `__metadata__` map of one safetensors file, read from its header
+/// only (the file can be ~1 GB; it is never loaded whole).
+fn safetensors_metadata(path: &Path) -> Result<std::collections::HashMap<String, String>> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path)?;
+    let mut len = [0u8; 8];
+    f.read_exact(&mut len)?;
+    let n = u64::from_le_bytes(len) as usize;
+    if n == 0 || n > 16 << 20 {
+        bail!("{}: bad safetensors header length {n}", path.display());
+    }
+    let mut header = vec![0u8; n];
+    f.read_exact(&mut header)?;
+    let v: serde_json::Value = serde_json::from_slice(&header)
+        .with_context(|| format!("{}: bad safetensors header", path.display()))?;
+    Ok(v.get("__metadata__")
+        .and_then(|m| m.as_object())
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// Total bytes of a file, or of a directory's `.safetensors` files.
+fn bundle_bytes(path: &Path) -> u64 {
+    if path.is_file() {
+        return std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    }
+    std::fs::read_dir(path)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().is_some_and(|x| x == "safetensors"))
+                .filter_map(|e| e.metadata().ok())
+                .map(|m| m.len())
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+/// Check a tiny bundle before shipping it. Prints the manifest and the
+/// budget; any failure is a hard error (nothing is silently excluded).
+fn tiny_check(
+    transformer: &Path,
+    tae: &Path,
+    embeds: Option<&Path>,
+    gallery: Option<&Path>,
+) -> Result<()> {
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    // --- DiT: must be Q4 HQQ, must not be FP16 / Q8. ---
+    let wsrc = SafetensorsDir::open(transformer)?;
+    let miss = missing(&wsrc, &wan_manifest(&WanConfig::fastwan_1_3b()));
+    if !miss.is_empty() {
+        bail!(
+            "{} DiT tensors missing from {}, e.g. {:?}",
+            miss.len(),
+            transformer.display(),
+            &miss[..miss.len().min(3)]
+        );
+    }
+    let probe = "blocks.0.ffn.net.0.proj.weight";
+    let stored_q4 = wsrc.contains_raw(&format!("{probe}.q4"));
+    let stored_q8 = wsrc.contains_raw(&format!("{probe}.q8"));
+    let plain = wsrc.contains_raw(&format!("{probe}.weight"));
+    if stored_q8 || plain {
+        bail!(
+            "tiny DiT must be int4-hqq-g64, but {} stores it as {} (make one with: fastwan quantize --transformer <dir> --weights int4-hqq-g64 --out <file>)",
+            transformer.display(),
+            if stored_q8 { "int8" } else { "native/f16" }
+        );
+    }
+    if !stored_q4 {
+        bail!(
+            "{} has no stored Q4 DiT weights (expected blocks.N.*.weight.q4)",
+            transformer.display()
+        );
+    }
+    if transformer.is_file() {
+        match safetensors_metadata(transformer)?
+            .get("fastwan.weights")
+            .map(String::as_str)
+        {
+            Some("int4-hqq-g64") => {}
+            Some(other) => bail!(
+                "{} declares fastwan.weights = `{other}`, want `int4-hqq-g64`",
+                transformer.display()
+            ),
+            None => bail!(
+                "{} has no fastwan.weights metadata (not a `fastwan quantize` output)",
+                transformer.display()
+            ),
+        }
+    }
+    // --- Excluded: UMT5 must not be in the bundle. ---
+    if transformer.is_dir() {
+        if transformer.join("text_encoder").exists()
+            || transformer.join("text_encoder_q8").exists()
+            || transformer.join("text_encoder_q4").exists()
+        {
+            bail!(
+                "tiny bundle must not ship UMT5: {} contains a text_encoder directory",
+                transformer.display()
+            );
+        }
+        if wsrc.names().any(|n| n.contains("encoder.block.")) {
+            bail!(
+                "tiny bundle must not ship UMT5: {} contains encoder tensors",
+                transformer.display()
+            );
+        }
+    }
+    // --- TAEHV. ---
+    let tsrc = SafetensorsDir::open(tae)?;
+    let tcfg = TaeConfig::from_file_name(&tae.to_string_lossy()).unwrap_or_else(TaeConfig::taew2_1);
+    let miss = missing(&tsrc, &tae_manifest(&tcfg));
+    if !miss.is_empty() {
+        bail!(
+            "{} TAEHV tensors missing from {}, e.g. {:?}",
+            miss.len(),
+            tae.display(),
+            &miss[..miss.len().min(3)]
+        );
+    }
+    // --- Embeddings: one file, or a gallery. ---
+    let (embed_bytes, embed_note);
+    match (embeds, gallery) {
+        (Some(p), None) => {
+            let cfg = WanConfig::fastwan_1_3b();
+            let e = crate::gallery::load_embeds(p, &cfg)?;
+            embed_bytes = std::fs::metadata(p)?.len();
+            embed_note = format!(
+                "{} ({} tokens, {:.1} KiB)",
+                p.display(),
+                e.len() / cfg.text_dim,
+                embed_bytes as f64 / 1024.0
+            );
+        }
+        (None, Some(dir)) => {
+            let g = crate::gallery::Gallery::open(dir)?;
+            embed_bytes = bundle_bytes(dir);
+            embed_note = format!(
+                "{} ({} prompts, {:.1} MiB)",
+                dir.display(),
+                g.entries.len(),
+                embed_bytes as f64 / (1u64 << 20) as f64
+            );
+        }
+        (Some(_), Some(_)) => bail!("give --embeds or --gallery, not both"),
+        (None, None) => {
+            bail!("tiny needs precomputed embeddings: pass --embeds <file> or --gallery <dir>")
+        }
+    }
+    let dit_bytes = bundle_bytes(transformer);
+    let tae_bytes = bundle_bytes(tae);
+    let total = dit_bytes + tae_bytes + embed_bytes;
+    println!("tiny bundle (excludes the fastwan binary and any UMT5):");
+    println!(
+        "  DiT int4-hqq-g64  {}  {:.3} GiB",
+        transformer.display(),
+        gib(dit_bytes)
+    );
+    println!(
+        "  TAEHV             {}  {:.1} MiB",
+        tae.display(),
+        tae_bytes as f64 / (1u64 << 20) as f64
+    );
+    println!("  embeddings        {embed_note}");
+    println!("  total             {:.3} GiB", gib(total));
+    println!();
+    print!("{}", fastwan_core::tiny::budget());
+    println!(
+        "system RAM: 8 GiB; UMT5: not shipped (server encodes, or precompute with fastwan encode)"
+    );
     Ok(())
 }

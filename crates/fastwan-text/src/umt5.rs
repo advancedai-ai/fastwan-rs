@@ -10,7 +10,11 @@
 //! ```
 //! then a final RMS norm.
 
-use fastwan_core::{Error, Result, weights::SafetensorsDir};
+use fastwan_core::{
+    Error, Result,
+    quant::{Q4, Q8, Stored},
+    weights::{SafetensorsDir, WeightSource},
+};
 use rayon::prelude::*;
 
 #[derive(Debug, Clone)]
@@ -91,10 +95,18 @@ impl W<'_> {
 
 /// `y[t, r] = Σ_k x[t, k]·W[r, k]` for `n` tokens: each weight row is
 /// converted once and used for every token (the encoder is bound by reading
-/// weights, not by arithmetic).
-fn linear(x: &[f32], n: usize, w: &W<'_>) -> Vec<f32> {
+/// weights, not by arithmetic). `fill(r, buf)` materialises row `r` as f32;
+/// the plain loader converts it from its stored dtype, the quantized loader
+/// dequantizes it from its codes.
+fn linear_with<F: Fn(usize, &mut [f32]) + Sync>(
+    x: &[f32],
+    n: usize,
+    rows: usize,
+    cols: usize,
+    fill: F,
+) -> Vec<f32> {
     const BLOCK: usize = 32;
-    let (rows, k) = (w.rows, w.cols);
+    let k = cols;
     let cols: Vec<Vec<f32>> = (0..rows.div_ceil(BLOCK))
         .into_par_iter()
         .map(|b| {
@@ -103,7 +115,7 @@ fn linear(x: &[f32], n: usize, w: &W<'_>) -> Vec<f32> {
             let mut wr = vec![0.0f32; k];
             let mut out = vec![0.0f32; nr * n];
             for i in 0..nr {
-                w.row(r0 + i, &mut wr);
+                fill(r0 + i, &mut wr);
                 for t in 0..n {
                     let xt = &x[t * k..(t + 1) * k];
                     out[i * n + t] = xt.iter().zip(&wr).map(|(a, b)| a * b).sum();
@@ -122,6 +134,50 @@ fn linear(x: &[f32], n: usize, w: &W<'_>) -> Vec<f32> {
         }
     }
     y
+}
+
+fn linear(x: &[f32], n: usize, w: &W<'_>) -> Vec<f32> {
+    linear_with(x, n, w.rows, w.cols, |r, buf| w.row(r, buf))
+}
+
+/// A linear's weights as stored: plain (bf16 / f16 / f32) or quantized
+/// (fastwan-core Q8 group-128 / Q4 HQQ, the same stored layout the DiT
+/// exporter writes — see `fastwan_core::export`). A quantized encoder is
+/// what `scripts/pruna/quantize_umt5.py` produces: the loader detects it
+/// from the `.q8` / `.q4` tensors, so no flag is needed to load one.
+/// The embedding matrix stays plain (Pruna's HQQ quantizes `nn.Linear`
+/// modules only, and a row-gather needs no matmul).
+enum QW<'a> {
+    Plain(W<'a>),
+    Q8(Q8),
+    Q4(Q4),
+}
+
+/// Dequantized row `r` of a quantized linear, as f32.
+fn dequant_row(q: &Q8, r: usize, buf: &mut [f32]) {
+    let cols = q.cols;
+    let g = q.group;
+    for (i, b) in buf.iter_mut().enumerate() {
+        let idx = r * cols + i;
+        *b = q.q[idx] as f32 * q.scales[idx / g];
+    }
+}
+
+fn dequant_row4(q: &Q4, r: usize, buf: &mut [f32]) {
+    let cols = q.cols;
+    let g = q.group;
+    for (i, b) in buf.iter_mut().enumerate() {
+        let idx = r * cols + i;
+        *b = (q.q[idx] as f32 - q.zeros[idx / g]) * q.scales[idx / g];
+    }
+}
+
+fn linear_q(x: &[f32], n: usize, qw: &QW<'_>) -> Vec<f32> {
+    match qw {
+        QW::Plain(w) => linear(x, n, w),
+        QW::Q8(q) => linear_with(x, n, q.rows, q.cols, |r, buf| dequant_row(q, r, buf)),
+        QW::Q4(q) => linear_with(x, n, q.rows, q.cols, |r, buf| dequant_row4(q, r, buf)),
+    }
 }
 
 fn rms_norm(h: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
@@ -163,12 +219,12 @@ impl Umt5 {
     pub fn new(src: SafetensorsDir, cfg: Umt5Config) -> Result<Self> {
         let m = Self { cfg, src };
         // Fail at load, not mid-request, if the checkpoint is not a UMT5 encoder.
-        m.w(
+        m.qw(
             "encoder.block.0.layer.0.SelfAttention.q.weight",
             m.cfg.heads * m.cfg.d_kv,
             m.cfg.d_model,
         )?;
-        m.w(
+        m.qw(
             &format!(
                 "encoder.block.{}.layer.1.DenseReluDense.wo.weight",
                 m.cfg.layers - 1
@@ -178,6 +234,36 @@ impl Umt5 {
         )?;
         m.vec("encoder.final_layer_norm.weight", m.cfg.d_model)?;
         Ok(m)
+    }
+
+    /// A linear as stored: quantized (`.q8` / `.q4` + scale [+ zero]) if
+    /// the checkpoint stores it that way, else plain. Shape-checked either
+    /// way, so a quantized file with the wrong group or shape fails here.
+    fn qw(&self, name: &str, rows: usize, cols: usize) -> Result<QW<'_>> {
+        let key = name
+            .strip_suffix(".weight")
+            .ok_or_else(|| Error::Weights(format!("`{name}` is not a weight")))?;
+        match self.src.stored(key)? {
+            Some(Stored::Q8(q)) => {
+                if (q.rows, q.cols) != (rows, cols) {
+                    return Err(Error::Weights(format!(
+                        "`{name}` is stored q8 [{}, {}], expected [{rows}, {cols}]",
+                        q.rows, q.cols
+                    )));
+                }
+                Ok(QW::Q8(q))
+            }
+            Some(Stored::Q4(q)) => {
+                if (q.rows, q.cols) != (rows, cols) {
+                    return Err(Error::Weights(format!(
+                        "`{name}` is stored q4 [{}, {}], expected [{rows}, {cols}]",
+                        q.rows, q.cols
+                    )));
+                }
+                Ok(QW::Q4(q))
+            }
+            None => Ok(QW::Plain(self.w(name, rows, cols)?)),
+        }
     }
 
     fn w(&self, name: &str, rows: usize, cols: usize) -> Result<W<'_>> {
@@ -234,20 +320,20 @@ impl Umt5 {
         for l in 0..c.layers {
             let p = |s: &str| format!("encoder.block.{l}.{s}");
             let x = rms_norm(&h, &self.vec(&p("layer.0.layer_norm.weight"), d)?, c.eps);
-            let q = linear(
+            let q = linear_q(
                 &x,
                 n,
-                &self.w(&p("layer.0.SelfAttention.q.weight"), inner, d)?,
+                &self.qw(&p("layer.0.SelfAttention.q.weight"), inner, d)?,
             );
-            let k = linear(
+            let k = linear_q(
                 &x,
                 n,
-                &self.w(&p("layer.0.SelfAttention.k.weight"), inner, d)?,
+                &self.qw(&p("layer.0.SelfAttention.k.weight"), inner, d)?,
             );
-            let v = linear(
+            let v = linear_q(
                 &x,
                 n,
-                &self.w(&p("layer.0.SelfAttention.v.weight"), inner, d)?,
+                &self.qw(&p("layer.0.SelfAttention.v.weight"), inner, d)?,
             );
             let rel = self.w(
                 &p("layer.0.SelfAttention.relative_attention_bias.weight"),
@@ -284,28 +370,28 @@ impl Umt5 {
                     }
                 }
             });
-            let a = linear(
+            let a = linear_q(
                 &ctx,
                 n,
-                &self.w(&p("layer.0.SelfAttention.o.weight"), d, inner)?,
+                &self.qw(&p("layer.0.SelfAttention.o.weight"), d, inner)?,
             );
             h.iter_mut().zip(&a).for_each(|(hv, av)| *hv += av);
             let x = rms_norm(&h, &self.vec(&p("layer.1.layer_norm.weight"), d)?, c.eps);
-            let g = linear(
+            let g = linear_q(
                 &x,
                 n,
-                &self.w(&p("layer.1.DenseReluDense.wi_0.weight"), c.d_ff, d)?,
+                &self.qw(&p("layer.1.DenseReluDense.wi_0.weight"), c.d_ff, d)?,
             );
-            let u = linear(
+            let u = linear_q(
                 &x,
                 n,
-                &self.w(&p("layer.1.DenseReluDense.wi_1.weight"), c.d_ff, d)?,
+                &self.qw(&p("layer.1.DenseReluDense.wi_1.weight"), c.d_ff, d)?,
             );
             let gu: Vec<f32> = g.iter().zip(&u).map(|(a, b)| gelu_tanh(*a) * b).collect();
-            let f = linear(
+            let f = linear_q(
                 &gu,
                 n,
-                &self.w(&p("layer.1.DenseReluDense.wo.weight"), d, c.d_ff)?,
+                &self.qw(&p("layer.1.DenseReluDense.wo.weight"), d, c.d_ff)?,
             );
             h.iter_mut().zip(&f).for_each(|(hv, fv)| *hv += fv);
         }

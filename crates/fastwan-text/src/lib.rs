@@ -6,7 +6,15 @@
 //! encoded: Diffusers' `WanPipeline` masks the padding and then zeroes it, and
 //! T5's relative-position bias depends only on distances, so encoding
 //! `n` tokens and zero-padding to 512 is the same result for a fraction of the
-//! work.
+//! work. That truncation is already the shipped behaviour — see
+//! `docs/tiny.md` for why it is not a new optimisation.
+//!
+//! The linears also load quantized (Q8 group-128 / Q4 HQQ, the fastwan-core
+//! stored layout `scripts/pruna/quantize_umt5.py` writes): a checkpoint that
+//! stores a linear as `.q8` / `.q4` + scale [+ zero] is dequantized row by
+//! row exactly where the plain loader converts it from bf16. The embedding
+//! matrix stays plain (a row-gather, not a matmul; Pruna's HQQ quantizes
+//! `nn.Linear` modules only).
 
 pub mod umt5;
 
@@ -49,13 +57,24 @@ impl PromptEncoder {
     }
 
     pub fn tokenize(&self, prompt: &str) -> Result<Vec<u32>> {
+        let mut ids = self.tokenize_raw(prompt)?;
+        ids.truncate(self.text_len);
+        Ok(ids)
+    }
+
+    /// Token ids without the 512 truncation, for callers that must reject
+    /// an overlong prompt instead of silently truncating it (the tiny
+    /// server does: UMT5 supports at most `text_len` tokens).
+    pub fn token_count(&self, prompt: &str) -> Result<usize> {
+        Ok(self.tokenize_raw(prompt)?.len())
+    }
+
+    fn tokenize_raw(&self, prompt: &str) -> Result<Vec<u32>> {
         let enc = self
             .tokenizer
             .encode(clean_prompt(prompt), true)
             .map_err(|e| Error::Msg(format!("tokenize: {e}")))?;
-        let mut ids = enc.get_ids().to_vec();
-        ids.truncate(self.text_len);
-        Ok(ids)
+        Ok(enc.get_ids().to_vec())
     }
 
     /// `[text_len, d_model]`, rows past the prompt zeroed.

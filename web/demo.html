@@ -64,6 +64,7 @@ button:focus-visible, .chip:focus-visible { outline: 2px solid var(--ink); outli
 .modes button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
 .progress { height: 6px; background: var(--rule); border-radius: 3px; overflow: hidden; }
 .check { display: flex; gap: 8px; align-items: flex-start; font-size: 14px; margin-top: 12px; cursor: pointer; }
+#warm-state { display: flex; gap: 8px; align-items: center; margin: 0; }
 .check input { flex: none; width: auto; padding: 0; margin: 3px 0 0; accent-color: var(--accent); }
 .progress > div { height: 100%; width: 0; background: var(--accent); transition: width 0.2s; }
 .cmd { font: 0.8rem/1.5 var(--f-mono); background: var(--bg); border: 1px solid var(--rule); border-radius: 4px; padding: 8px 10px; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -142,6 +143,7 @@ code { font: 0.85em var(--f-mono); background: var(--accent-soft); padding: 1px 
         <textarea id="prompt" maxlength="2000">A red fox trots through fresh snow in a birch forest at dawn, its breath steaming, low golden sunlight, shallow depth of field.</textarea></label>
       <div class="chips" id="examples" aria-label="Example prompts"></div>
       <p class="msg note" id="gallery-note" hidden>This engine runs without the text encoder, so it can only make its precomputed prompts: pick one above. Add more with <code>fastwan encode</code>.</p>
+      <p class="msg note" id="adhoc-note" hidden></p>
       <div class="row">
         <label class="field"><span class="label">Size</span><select id="size"></select></label>
         <label class="field"><span class="label">Length</span><select id="length"></select></label>
@@ -151,6 +153,11 @@ code { font: 0.85em var(--f-mono); background: var(--accent-soft); padding: 1px 
         <label class="field"><span class="label">Seed</span><input id="seed" type="number" min="0" step="1" placeholder="random"></label>
         <button type="button" class="ghost" id="dice" style="flex:0 0 auto">New seed</button>
       </div>
+      <div class="row" id="warm-row" hidden>
+        <p class="hint" id="warm-state"><span class="dot wait" id="warm-dot"></span><span id="warm-text">Encoder: …</span></p>
+        <button type="button" class="ghost" id="warm-btn" style="flex:0 0 auto">Warm encoder</button>
+      </div>
+      <p class="msg note" id="cold-note" hidden>The encoder is cold — this first encode can take ~60 s. Use Warm encoder first, or just wait.</p>
       <button type="submit" class="primary" id="go" disabled>Generate clip</button>
       <p class="hint"><span id="steps-hint">3 denoising steps, 16 fps.</span> Ctrl/⌘ + Enter generates. <span id="where-engine">Clips stay on your machine: the engine runs on your GPU, and this page only talks to it.</span><span id="where-browser" hidden>Clips stay on your machine: the model runs on your GPU inside this tab.</span></p>
       <p class="msg bad" id="err" hidden></p>
@@ -250,24 +257,121 @@ async function refreshInfo() {
   try {
     const r = await fetch(api("/api/info"), { cache: "no-store" });
     info = await r.json();
+    engineReachable = true;
   } catch {
     setEngine("bad", SAME ? "Can't reach the engine. Restart fastwan serve." : `No engine at ${ENGINE}. Start one on this machine (see below).`);
     if (!SAME) $("connect").hidden = false;
-    $("go").disabled = true; schedule(3000); return;
+    $("go").disabled = true; engineReachable = false; warmState(); schedule(3000); return;
   }
-  if (info.error) { setEngine("bad", "Engine failed to start: " + info.error); $("go").disabled = true; return; }
+  if (info.error) { setEngine("bad", "Engine failed to start: " + info.error); $("go").disabled = true; engineReachable = false; warmState(); return; }
   if (!info.ready) {
     const secs = info.loading_s != null ? ` · ${Math.round(info.loading_s)} s` : "";
     setEngine("wait", `Loading the model: ${info.loading || "starting"}${secs}`);
-    $("go").disabled = true; schedule(1500); return;
+    $("go").disabled = true; warmState(); schedule(1500); return;
   }
   setEngine("ok", `${info.model} · ${info.backend}`);
   if (!SAME) $("connect").hidden = true;
   $("synthetic").hidden = !info.synthetic;
   applyGallery(info.gallery);
+  updateAdhocNote();
+  warmState();
   fillOptions();
   setupUpscale(info.upscale || []);
   $("go").disabled = !!job;
+}
+// Ad-hoc prompts: only the engine can encode them (resident UMT5, or the
+// synthetic model's random embeddings). A gallery-only engine and the
+// browser engine have no text encoder, so they stay on gallery prompts.
+// `adhoc` is derived from /api/info: the server lists `gallery` only when
+// it has no encoder. The prompt box is editable exactly when adhoc is on.
+let adhoc = false;
+function updateAdhocNote() {
+  adhoc = MODE === "engine" && !gallery;
+  $("prompt").readOnly = !adhoc;
+  const n = $("adhoc-note");
+  if (MODE === "browser") {
+    n.hidden = false;
+    n.textContent = "In this browser the model has no text encoder: pick a gallery prompt. For a prompt of your own, switch to Local engine — the server encodes it.";
+  } else if (adhoc) {
+    n.hidden = false;
+    n.textContent = info?.synthetic
+      ? "Any prompt works here, but this is the synthetic model, so clips are coloured noise."
+      : "Ad-hoc prompts are encoded on the server (UMT5). A new prompt's first encode can take ~60 s; repeats come from the cache, instantly.";
+  } else {
+    n.hidden = true;
+  }
+}
+// Where a job's embeddings came from (job status `cache`): shown in the
+// stages and the finished summary, so a cache hit is never mistaken for a
+// fresh encode and vice versa.
+const CACHE_LABEL = { fresh: "fresh encode", hit: "cache hit", gallery: "gallery", synthetic: "synthetic", "": "" };
+const cacheLabel = (c) => CACHE_LABEL[c] ?? c;
+function cacheNote(s) {
+  if (!s.cache) return "";
+  let n = ` · embeddings: ${cacheLabel(s.cache)}`;
+  if (s.cache === "fresh") n += info?.embed_cache ? " (saved to the embedding cache — the next run of this prompt is instant)" : " (kept in the server's memory cache)";
+  return n;
+}
+// Encoder-warm indicator + Warm button (server mode only). Driven by
+// /api/info alone — `encoder_warm` is real server state (startup warm-up,
+// a warm job, or any UMT5 encode), never inferred from `ready`, which
+// only means the engine loaded. No-encoder engines (gallery/synthetic)
+// get no warm/cold state at all; an unreachable server shows offline.
+let warming = false;
+let engineReachable = false;
+function warmState() {
+  const row = $("warm-row");
+  if (MODE !== "browser" && !engineReachable) {
+    row.hidden = false;
+    $("warm-dot").className = "dot bad";
+    $("warm-text").textContent = "Encoder offline — can't reach the engine.";
+    $("warm-btn").disabled = true;
+    return;
+  }
+  if (MODE !== "engine" || !info?.ready || info.gallery || info.synthetic) { row.hidden = true; return; }
+  row.hidden = false;
+  const dot = $("warm-dot"), text = $("warm-text"), btn = $("warm-btn");
+  if (warming) {
+    dot.className = "dot wait"; text.textContent = "Warming the encoder…";
+    btn.disabled = true; btn.textContent = "Warming…";
+  } else if (info.encoder_warm) {
+    dot.className = "dot ok"; text.textContent = "Encoder warm — next prompt ~2 s";
+    btn.disabled = false; btn.textContent = "Warm encoder";
+  } else {
+    dot.className = "dot wait"; text.textContent = "Encoder cold — first prompt ~60 s";
+    btn.disabled = false; btn.textContent = "Warm encoder";
+  }
+  if (info.encoder_warm) $("cold-note").hidden = true;
+}
+// Warm the prompt in the box if one is typed (the next generate is then a
+// cache hit); otherwise the server's default prompt. The button disables
+// while warming; a 202 means the queue was busy, so poll the warm jobs.
+async function warmEncoder() {
+  if (warming || MODE !== "engine" || !info?.ready || info.gallery || info.synthetic) return;
+  warming = true; warmState();
+  const typed = $("prompt").value.trim();
+  const body = typed ? { prompt: typed } : {};
+  try {
+    const r = await fetch(api("/api/warm"), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const v = await r.json();
+    if (!r.ok && r.status !== 202) throw new Error(v.error || `The engine answered ${r.status}.`);
+    if (r.status === 202) await waitWarmJobs(v.ids || []);
+    warming = false;
+    await refreshInfo(); warmState();
+  } catch (err) {
+    warming = false; warmState();
+    showError("Warm-up failed: " + err.message);
+  }
+}
+async function waitWarmJobs(ids) {
+  for (const id of ids) {
+    for (;;) {
+      const s = await (await fetch(api(`/api/jobs/${id}`), { cache: "no-store" })).json();
+      if (s.stage === "done") break;
+      if (s.stage === "failed") throw new Error(s.error || "warm-up failed");
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
 }
 // Gallery mode (`fastwan serve --gallery`): no text encoder, so the prompt is
 // picked from the engine's precomputed list instead of typed.
@@ -334,8 +438,12 @@ function renderStages(s) {
     let cls = "", detail = "–";
     if (s) {
       if (key === "encoding") {
-        if (st === "encoding") { cls = "active"; detail = "UMT5…"; }
-        else if (st !== "queued") { cls = "done"; detail = `${fmt(s.encode_s)} · ${s.tokens} tok`; }
+        // While encoding, the job status does not yet say whether this is
+        // a cache hit or a fresh encode — so say how long a fresh one can
+        // take instead of implying it is instant. Once done, the cell
+        // reports the measured time and where the embeddings came from.
+        if (st === "encoding") { cls = "active"; detail = "encoding… · a first use can take ~60 s"; }
+        else if (st !== "queued") { cls = "done"; detail = `${fmt(s.encode_s)} · ${s.tokens} tok${s.cache ? ` · ${cacheLabel(s.cache)}` : ""}`; }
         else detail = "queued";
       } else if (key.startsWith("step")) {
         const k = +key.slice(4);
@@ -357,8 +465,23 @@ async function generate(e) {
   if (job?.long) { try { bw.eng?.stop(); } catch {} $("go").disabled = true; $("go").textContent = "Stopping…"; return; }
   if (!info?.ready || job) return;
   $("err").hidden = true;
+  // Fail fast, with the server's own messages, before queueing. The token
+  // limit (>512) can only be counted by the server's tokenizer, so that
+  // error still arrives as a failed job (see pollJob).
+  const prompt = $("prompt").value.trim();
+  if (!prompt) { showError("Write a prompt first."); return; }
+  if ([...prompt].length > 2000) { showError("Prompts are limited to 2000 characters."); return; }
   const [width, height] = $("size").value.split("x").map(Number);
   if (MODE === "browser") return browserGenerate(width, height, +$("length").value);
+  // Gallery-only engine: refuse a prompt it cannot encode now, with the
+  // server's message, instead of after it has waited in the queue.
+  if (gallery && !gallery.some((p) => norm(p) === norm(prompt))) {
+    showError(`This engine has no text encoder: pick one of its ${gallery.length} gallery prompts.`);
+    return;
+  }
+  // Cold encoder: warn once, in one line under the input, that this first
+  // encode can take ~60 s — no blocking modal, and the job still runs.
+  if (MODE === "engine" && adhoc && info && !info.encoder_warm && !info.synthetic) $("cold-note").hidden = false;
   const body = { prompt: $("prompt").value, width, height, frames: +$("length").value };
   if (+$("bw-up").value && info?.upscale?.includes(+$("bw-up").value)) body.upscale = +$("bw-up").value;
   if ($("seed").value !== "") body.seed = Math.max(0, Math.floor(+$("seed").value));
@@ -420,18 +543,23 @@ async function pollJob() {
   if (s.stage === "failed") { showError("Generation failed: " + s.error); resetButton(); return; }
   if (s.stage === "done") {
     finishClip(s);
-    resetButton(); return;
+    resetButton();
+    // A fresh encode warms the encoder: re-read /api/info so the warm
+    // indicator reflects the current server state (once per generation,
+    // not a loop).
+    refreshInfo();
+    return;
   }
   poll = setTimeout(pollJob, 250);
 }
 
 function finishClip(s) {
   if (s.long) {
-    $("summary").textContent = `${s.frames} frames (${(s.frames / FPS).toFixed(1)} s) · ${s.width}×${s.height} · seed ${s.seed} · ${s.blocks.length} blocks · first frames ${s.first_s.toFixed(1)} s · total ${s.total_s.toFixed(1)} s${s.stopped ? " · stopped" : ""}${upSummary()}`;
+    $("summary").textContent = `${s.frames} frames (${(s.frames / FPS).toFixed(1)} s) · ${s.width}×${s.height} · seed ${s.seed} · ${s.blocks.length} blocks · first frames ${s.first_s.toFixed(1)} s · total ${s.total_s.toFixed(1)} s${s.stopped ? " · stopped" : ""}${cacheNote(s)}${upSummary()}`;
     addHistory(s); return;
   }
   const steps = s.steps.reduce((a, b) => a + b, 0);
-  $("summary").textContent = `${s.frames} frames · ${s.width}×${s.height} · seed ${s.seed} · prompt ${s.encode_s.toFixed(1)} s · denoise ${steps.toFixed(1)} s · decode ${s.decode_s.toFixed(1)} s · total ${s.total_s.toFixed(1)} s${s.upscale ? ` · upscaled ×${s.upscale} (${s.width * s.upscale}×${s.height * s.upscale}) ${s.upscale_s.toFixed(1)} s` : upSummary()}`;
+  $("summary").textContent = `${s.frames} frames · ${s.width}×${s.height} · seed ${s.seed} · prompt ${s.encode_s.toFixed(1)} s${cacheNote(s)} · denoise ${steps.toFixed(1)} s · decode ${s.decode_s.toFixed(1)} s · total ${s.total_s.toFixed(1)} s${s.upscale ? ` · upscaled ×${s.upscale} (${s.width * s.upscale}×${s.height * s.upscale}) ${s.upscale_s.toFixed(1)} s` : upSummary()}`;
   addHistory(s);
 }
 
@@ -570,11 +698,13 @@ function setMode(m) {
 function bwStatus(kind, text) { $("bw-status").textContent = text; if (MODE === "browser") setEngine(kind, text); }
 function mb(n) { return n >= 1e9 ? (n / 1e9).toFixed(2) + " GB" : (n / 1e6).toFixed(n < 1e7 ? 1 : 0) + " MB"; }
 async function showBrowserInfo() {
+  updateAdhocNote();
+  warmState();
   if (bw.loaded) {
     info = { ready: true, model: bw.loaded, backend: bw.eng.adapter(), gallery: bw.entries.map((e) => e.prompt), max_pixels: MOBILE ? 480 * 272 : 832 * 480, max_frames: MOBILE ? 33 : 81, synthetic: bw.manifest.model === "tiny", long: !!bw.long };
     setEngine("ok", `${info.model} · ${info.backend}`);
     $("synthetic").hidden = true;
-    applyGallery(info.gallery); fillOptions(); $("go").disabled = !!job;
+    applyGallery(info.gallery); updateAdhocNote(); fillOptions(); $("go").disabled = !!job;
     return;
   }
   info = null; $("go").disabled = true;
@@ -887,7 +1017,7 @@ async function browserGenerateLong(width, height, frames, entry, seed) {
 }
 async function browserGenerate(width, height, frames) {
   const prompt = $("prompt").value, entry = bw.entries.find((e) => norm(e.prompt) === norm(prompt));
-  if (!entry) { showError("Pick one of the gallery prompts: the browser engine has no text encoder."); return; }
+  if (!entry) { showError("Pick one of the gallery prompts: the browser engine has no text encoder. For a prompt of your own, switch to Local engine — the server encodes it."); return; }
   const seed = $("seed").value !== "" ? Math.max(0, Math.floor(+$("seed").value)) : Math.floor(Math.random() * 1e9);
   if (bw.long) return browserGenerateLong(width, height, frames, entry, seed);
   const id = Date.now();
@@ -1011,6 +1141,7 @@ $("selftest").hidden = !new URLSearchParams(location.search).has("selftest");
 $("st-run").onclick = selfTest;
 $("st-bench").onclick = benchF16;
 $("bw-load").onclick = () => bwLoad().catch((err) => { crumb(false); bwStatus("bad", "Loading failed: " + err.message); $("bw-load").disabled = false; });
+$("warm-btn").onclick = warmEncoder;
 setMode(MODE);
 showCrash();
 renderStages(null);

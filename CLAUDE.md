@@ -2,8 +2,8 @@
 
 State and invariants only; the reasoning is in `docs/design.md`.
 
-- One op vocabulary (`fastwan_core::Backend`), three implementations. A new op
-  means: CPU reference, WGSL kernel, CUDA kernel, and a case in
+- One op vocabulary (`fastwan_core::Backend`), four implementations. A new op
+  means: CPU reference, WGSL kernel, CUDA kernel, Metal kernel, and a case in
   `fastwan-model/src/check.rs`, all in the same change.
 - The CPU backend is ground truth. GPU code is trusted only after
   `fastwan check --backend <b>` passes on that hardware. Both pass on an RTX
@@ -130,6 +130,21 @@ State and invariants only; the reasoning is in `docs/design.md`.
   dense stays clean, so auto picks dense there
   (`docs/runs/2026-11-14-vast-4090-short-clips-vsa`). The VSA
   CPU path is fastvideo-rs's host oracle; keep GPU kernels checked against it.
+- No host wait in the step loop (fastvideo-rs's lazy step events and
+  device-residency rule, its `docs/perf/h3-denoise-graphs.md` / ADR-0003):
+  CUDA `upload` / `upload_table` / `write` go through a pinned ring
+  (`UploadRing`, 128 MB, sources ≤ 32 MB; `FASTWAN_CUDA_NO_PIN=1` restores
+  the pageable copy + stream sync each), and the DMD loop records an event
+  per step (`Backend::mark`, `clock::StepClock`) instead of a sync, so the
+  next step's host noise draw (~42 ms for 81 frames on a 4-core host) runs
+  under the device's forward. `FASTWAN_STEP_SYNC=1` restores the sync per
+  step. On an RTX PRO 6000 Server Edition (256-core host): byte-identical
+  with and without both switches, and no faster (denoise 1.58 s either
+  way): that host never made the GPU wait. CUDA `check` 70 / 70
+  (`docs/runs/2026-12-10-runpod-pro6000-lazy-steps`). `causal.rs` packs
+  cache prefixes with `kv_store` (all heads in one call; CUDA does it as
+  one `cuMemcpy2DAsync`), never a copy per head: `--causal` 237 frames
+  11.5 → 11.36 s, byte-identical (`docs/runs/2026-12-10-runpod-pro6000-round2`).
 - Rentals: `scripts/vast/` (no SSH; R2 command channel). Arm a destroy timer
   at rent time, `timeout` every command, run the decisive work first.
   The boot pulls the weights with weights-rs's `weights plan -j 32` (its
@@ -146,6 +161,11 @@ State and invariants only; the reasoning is in `docs/design.md`.
   libnvrtc alone.
 - WGSL kernels and their CUDA twins share structure (`fw_<op>` in
   `kernels.cu`). Change both. `fw_` because `norm` collides with a CUDA builtin.
+  The MSL kernels in `fastwan-metal/src/shaders/` mirror the WGSL ones 1:1
+  (workgroup = threadgroup, `workgroupBarrier` = `threadgroup_barrier`); a
+  WGSL change that alters indexing or epilogues needs the MSL twin updated
+  too, and the gate is `fastwan check --backend metal` on a Mac
+  (`docs/nomac-test.md`), not a Linux type-check.
 - Shader change → `python3 web/build.py` (the test page inlines the shaders;
   `web_page_embeds_current_shaders` fails otherwise).
 - WebGPU kernel defaults (2026-11-14, RTX 4090): `linear4` (128×128 GEMM, 8×8
@@ -199,7 +219,7 @@ State and invariants only; the reasoning is in `docs/design.md`.
   GB vs 2.98 / 2.84 GB f16): GPU memory −1.1 to −1.3 GB, quality like a
   backend switch, 13–14% slower in Chrome (`docs/runs/2026-11-24-vast-4090-int8-fp8-eval`).
 - 4-bit (`--weights int4[-hqq][-gN][-ffn]`, `quant::Q4`): real kernels on all
-  three backends. Every variant changes the sample for a seed (fox 21–23 dB vs
+  four backends. Every variant changes the sample for a seed (fox 21–23 dB vs
   int8's 34.6) without visible artifacts. Quantized checkpoints
   (`fastwan quantize`, format in `export.rs`, stored in R2 under
   `fv-weights/weights/fastwan21-1.3b-quant/`): int4-hqq-g64-ffn 1.18 GB,
@@ -312,6 +332,16 @@ State and invariants only; the reasoning is in `docs/design.md`.
 - Headless Chrome on SwiftShader needs `--use-vulkan=swiftshader
   --use-webgpu-adapter=swiftshader --use-angle=swiftshader`: with only the
   adapter flag, drawing on a WebGPU canvas loses the device ("Destroyed").
+- Metal (`fastwan-metal`, `docs/metal.md`): native Metal on Apple Silicon,
+  f32 activations, f16/Q8/Q4 weights dequantized in the linear kernel, flash
+  attention for `d % 16 == 0 && d <= 128` with a plain BK=16 fallback, VSA
+  ported (radix-select top-k, no atomics). `--backend metal` needs
+  `--features metal` on macOS 13+; `auto` prefers it there when a device
+  answers. v1 is a 64×64 tiled GEMM (no tensor cores, no MPS), no buffer
+  recycling, MSL compiled at runtime on first use. Not yet verified on
+  hardware: the gate is `fastwan check --backend metal` on a NoMac Mac
+  (`docs/nomac-test.md`); the GitHub `macos` workflow runs the same check
+  on a macos-15 runner as a real gate, no `continue-on-error`.
 - Tests: `cargo test --workspace` (needs a Vulkan driver for the WebGPU suite:
   `mesa-vulkan-drivers`); NVRTC kernel compile needs libnvrtc on
   `LD_LIBRARY_PATH` (`pip install nvidia-cuda-nvrtc-cu12`).

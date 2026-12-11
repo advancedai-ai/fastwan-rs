@@ -14,6 +14,7 @@ model and written for consumer hardware instead of a datacenter.
 |---|---|---|---|
 | `wgpu` | **NVIDIA, AMD, Intel, Apple**: Vulkan / DX12 / Metal, and browsers | f32 activations, f16 weights | conformance passes on an RTX 4090 (Vulkan); **832×480×81 clip in 42.7 s** (12.9 s per DMD step with VSA + 3.5 s TAEHV) |
 | `cuda` | NVIDIA sm_80+ | bf16, cuBLAS GEMMs, tensor-core attention + VSA | conformance passes on an RTX 4090; **832×480×81 clip in 6.9 s** (1.35 s per DMD step with VSA + TAEHV) |
+| `metal` | **Apple Silicon Macs** (macOS 13+, `--features metal`) | f32 activations, f16/Q8/Q4 weights, native Metal kernels | **not yet verified on hardware** — `fastwan check --backend metal` on a Mac is the gate ([`docs/metal.md`](docs/metal.md), [`docs/nomac-test.md`](docs/nomac-test.md)) |
 | `cpu` | anywhere | f32 | the reference every backend is checked against |
 
 **VRAM** (measured on an RTX 4090, `docs/runs/2026-11-03-vast-4090-vram`):
@@ -33,8 +34,12 @@ int4-hqq-g64-ffn --out fastwan-int4.safetensors` writes a 1.18 GB checkpoint
 gives a different sample per seed rather than a worse one; peak VRAM 3.4 GB
 (CUDA) / 5.4 GB (WebGPU).
 
-`--backend auto` picks CUDA when it is built in and a device answers, and
-WebGPU otherwise.
+`--backend auto` picks Metal on macOS when it is built in and a device
+answers, CUDA otherwise when built in and a device answers, and WebGPU
+otherwise. The Metal backend is documented in
+[`docs/metal.md`](docs/metal.md); its hardware gate
+(`fastwan check --backend metal` on a NoMac cloud Mac) is in
+[`docs/nomac-test.md`](docs/nomac-test.md).
 
 ## Install
 
@@ -56,13 +61,22 @@ semantic-release; `docs/` and `chore:` changes release nothing.
 ```bash
 cargo build --release                      # WebGPU + CPU
 cargo build --release --features cuda      # + CUDA (no CUDA toolkit needed to build)
+cargo build --release --features metal     # + native Metal (macOS 13+, Apple Silicon)
 ```
+
+`--backend auto` picks Metal on macOS when it is built in and a device
+answers, CUDA otherwise when built in and a device answers, and WebGPU
+otherwise.
 
 ```bash
 ./target/release/fastwan check             # every kernel vs the CPU reference, on your GPU
 ./target/release/fastwan plan --vram-gib 12 --backend wgpu
 ./target/release/fastwan bench --layers 4  # synthetic weights, real 480p geometry
+./target/release/fastwan plan --profile tiny --vram-gib 2  # the stripped 2 GiB profile
 ```
+
+The tiny profile — Q4 HQQ, dense only, precomputed embeddings, 480×272×33,
+server denoises / browser decodes — is documented in [`docs/tiny.md`](docs/tiny.md).
 
 ### Tasks
 
@@ -209,6 +223,7 @@ crates/fastwan-core    config, geometry, DMD schedule, RoPE, weights, Backend tr
 crates/fastwan-cpu     reference backend
 crates/fastwan-wgpu    WebGPU backend (src/shaders/*.wgsl)
 crates/fastwan-cuda    CUDA backend (src/kernels.cu, NVRTC + cuBLAS)
+crates/fastwan-metal   native Metal backend for Apple Silicon (src/shaders/*.metal)
 crates/fastwan-model   Wan DiT, TAEHV, ×4 upscaler, DMD pipeline, conformance checker
 crates/fastwan-web     the WebGPU engine as wasm, for Prompt Studio's in-browser mode
 crates/fastwan-text    tokenizer + UMT5-XXL encoder (CPU, bf16 weights in place)

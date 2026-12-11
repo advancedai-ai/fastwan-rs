@@ -85,6 +85,8 @@ pub struct Cuda {
     /// bf16 scratch for the int8 weight being multiplied (grown on demand;
     /// one stream, so consecutive GEMMs reuse it safely).
     q8_scratch: std::sync::Mutex<Option<CuBuf>>,
+    /// Pinned staging for small uploads and writes (no stream sync each).
+    ring: UploadRing,
     /// `FASTWAN_CUDA_SCALAR_CONV=1`: the pre-tensor-core conv, for A/B.
     scalar_conv: bool,
     /// `FASTWAN_CUDA_ATTN_VARIANT` = 0 | 1 | 2: which MMA attention kernels
@@ -458,6 +460,7 @@ impl Cuda {
             fp8: (maj, min) >= (8, 9)
                 && !std::env::var("FASTWAN_CUDA_NO_FP8").is_ok_and(|v| v == "1"),
             q8_scratch: std::sync::Mutex::new(None),
+            ring: UploadRing::new(),
             scalar_conv: std::env::var("FASTWAN_CUDA_SCALAR_CONV").is_ok_and(|v| v == "1"),
             attn_variant: std::env::var("FASTWAN_CUDA_ATTN_VARIANT")
                 .ok()
@@ -570,6 +573,28 @@ impl Cuda {
 }
 
 impl Cuda {
+    /// A buffer of `data` (u16 words; `len` elements of the buffer's kind),
+    /// uploaded through the ring.
+    fn upload_u16(&self, data: &[u16], f32: bool, len: usize) -> CuBuf {
+        let n = data.len().max(1);
+        // SAFETY: fully overwritten below (or a one-word pad nothing reads).
+        let s = unsafe { self.stream.alloc::<u16>(n) }.expect("cuda alloc");
+        let buf = CuBuf {
+            s: Arc::new(s),
+            len,
+            f32,
+        };
+        self.htod_u16(self.ptr(&buf), data);
+        buf
+    }
+
+    fn htod_u16(&self, dst: u64, data: &[u16]) {
+        // SAFETY: `u16` reinterpreted as its bytes.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2) };
+        self.ring.htod(&self.ctx, &self.stream, dst, bytes);
+    }
+
     /// 32-bit words (u32 tables or f32 scratch), via the f32 table path.
     fn words(&self, bits: &[u32]) -> CuBuf {
         let v: Vec<f32> = bits.iter().map(|&b| f32::from_bits(b)).collect();
@@ -638,12 +663,7 @@ impl Backend for Cuda {
 
     fn upload(&self, data: &[f32]) -> CuBuf {
         let h: Vec<u16> = data.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
-        let h = if h.is_empty() { vec![0] } else { h };
-        CuBuf {
-            s: Arc::new(self.stream.clone_htod(&h).expect("upload")),
-            len: data.len(),
-            f32: false,
-        }
+        self.upload_u16(&h, false, data.len())
     }
 
     fn upload_table(&self, data: &[f32]) -> CuBuf {
@@ -654,24 +674,13 @@ impl Backend for Cuda {
                 [(b & 0xffff) as u16, (b >> 16) as u16]
             })
             .collect();
-        CuBuf {
-            s: Arc::new(self.stream.clone_htod(&h).expect("upload")),
-            len: data.len(),
-            f32: true,
-        }
+        self.upload_u16(&h, true, data.len())
     }
 
     fn write(&self, buf: &CuBuf, data: &[f32]) {
         assert!(!buf.f32 && data.len() <= buf.len);
         let h: Vec<u16> = data.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
-        // SAFETY: `h` is a host slice of `data.len()` u16s and the
-        // destination holds at least that many; the copy is ordered on this
-        // stream and `h` is kept alive until the stream is synchronised.
-        unsafe {
-            cudarc::driver::result::memcpy_htod_async(self.ptr(buf), &h, self.stream.cu_stream())
-                .expect("write");
-        }
-        self.stream.synchronize().expect("sync");
+        self.htod_u16(self.ptr(buf), &h);
     }
 
     fn download(&self, buf: &CuBuf) -> Vec<f32> {
@@ -709,6 +718,81 @@ impl Backend for Cuda {
 
     fn buf_len(&self, buf: &CuBuf) -> usize {
         buf.len
+    }
+
+    /// One 2-D device copy for every head instead of one copy per head (the
+    /// trait default): the cache's stores and prefix packing were ~50k
+    /// copies per LongLive clip (longlive-rs). Same bytes moved, so the
+    /// cache is identical.
+    #[allow(clippy::too_many_arguments)]
+    fn kv_store(
+        &self,
+        src: &CuBuf,
+        n: usize,
+        from: usize,
+        len: usize,
+        heads: usize,
+        d: usize,
+        dst: &CuBuf,
+        dst_row: usize,
+        stride: usize,
+        _half: bool,
+    ) {
+        if len == 0 || heads == 0 {
+            return;
+        }
+        assert!(
+            src.f32 == dst.f32
+                && from + len <= n
+                && dst_row + len <= stride
+                && ((heads - 1) * n + from + len) * d <= src.len
+                && ((heads - 1) * stride + dst_row + len) * d <= dst.len,
+            "kv_store: mixed bf16 / f32 buffers or out of range"
+        );
+        let e = if src.f32 { 4 } else { 2 };
+        let (spitch, dpitch) = (n * d * e, stride * d * e);
+        // cuMemcpy2D takes pitches below 2 GiB (CU_DEVICE_ATTRIBUTE_MAX_PITCH).
+        if heads == 1 || spitch.max(dpitch) >= 1 << 31 {
+            for h in 0..heads {
+                self.copy(
+                    src,
+                    (h * n + from) * d,
+                    dst,
+                    (h * stride + dst_row) * d,
+                    len * d,
+                );
+            }
+            return;
+        }
+        use cudarc::driver::sys;
+        let p = sys::CUDA_MEMCPY2D_st {
+            srcXInBytes: from * d * e,
+            srcY: 0,
+            srcMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+            srcHost: std::ptr::null(),
+            srcDevice: self.ptr(src),
+            srcArray: std::ptr::null_mut(),
+            srcPitch: spitch,
+            dstXInBytes: dst_row * d * e,
+            dstY: 0,
+            dstMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+            dstHost: std::ptr::null_mut(),
+            dstDevice: self.ptr(dst),
+            dstArray: std::ptr::null_mut(),
+            dstPitch: dpitch,
+            WidthInBytes: len * d * e,
+            Height: heads,
+        };
+        // SAFETY: every row of both rectangles is inside its allocation
+        // (asserted above); the copy is queued on the compute stream.
+        self.timed(
+            || "kv_store (2d copy)".into(),
+            || unsafe {
+                sys::cuMemcpy2DAsync_v2(&p, self.stream.cu_stream())
+                    .result()
+                    .expect("kv_store 2d copy");
+            },
+        );
     }
 
     fn copy(&self, src: &CuBuf, so: usize, dst: &CuBuf, d: usize, len: usize) {
@@ -816,6 +900,10 @@ impl Backend for Cuda {
 
     fn sync(&self) {
         self.stream.synchronize().expect("sync");
+    }
+
+    fn mark(&self) -> Option<Box<dyn fastwan_core::backend::Mark>> {
+        CuMark::record(&self.stream).map(|m| Box::new(m) as Box<dyn fastwan_core::backend::Mark>)
     }
 
     fn profile_report(&self) -> Option<String> {
@@ -1687,6 +1775,105 @@ impl Cuda {
                 Arg::I(dir),
             ],
         );
+    }
+}
+
+/// Small compute-stream uploads (modulation tables, latents, RoPE tables,
+/// per-step noise) staged in a pinned ring and copied without waiting:
+/// ltx-rs's ring, after fastvideo-rs's rule that the denoise hot path never
+/// stalls the host on the device (its ADR-0003, `docs/perf/h3-denoise-graphs.md`).
+/// A pageable copy is followed by a stream sync (cudarc's `clone_htod` does
+/// the same), which idled the GPU once per upload. On wrap the stream is
+/// synced once, which retires every earlier copy out of the ring. Sources
+/// over `RING_MAX` keep the pageable copy and its sync.
+/// `FASTWAN_CUDA_NO_PIN=1` turns it off.
+pub(crate) struct UploadRing {
+    on: bool,
+    buf: std::sync::Mutex<Option<(cudarc::driver::PinnedHostSlice<u8>, usize)>>,
+}
+
+impl UploadRing {
+    const RING: usize = 128 << 20;
+    const RING_MAX: usize = 32 << 20;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            on: !std::env::var("FASTWAN_CUDA_NO_PIN").is_ok_and(|v| v == "1"),
+            buf: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Copy `src` to `dst` on `st` (the compute stream). Returns without
+    /// waiting when the ring takes it; otherwise the copy is waited for.
+    pub(crate) fn htod(
+        &self,
+        ctx: &Arc<cudarc::driver::CudaContext>,
+        st: &Arc<CudaStream>,
+        dst: u64,
+        src: &[u8],
+    ) {
+        if src.is_empty() {
+            return;
+        }
+        if self.on && src.len() <= Self::RING_MAX {
+            let mut g = self.buf.lock().unwrap();
+            if g.is_none() {
+                // SAFETY: every slot is written before a copy reads it.
+                if let Ok(b) = unsafe { ctx.alloc_pinned_with_flags::<u8>(Self::RING, 0) } {
+                    *g = Some((b, 0));
+                }
+            }
+            if let Some((buf, used)) = g.as_mut() {
+                if *used + src.len() > Self::RING {
+                    // Every copy out of the ring was queued on this stream.
+                    st.synchronize().expect("sync");
+                    *used = 0;
+                }
+                let off = *used;
+                let slot = &mut buf.as_mut_slice().expect("pinned")[off..off + src.len()];
+                slot.copy_from_slice(src);
+                *used = (off + src.len()).div_ceil(256) * 256;
+                // SAFETY: the slot is not rewritten until the stream has been
+                // synchronised at the next wrap, after this copy completed.
+                unsafe {
+                    cudarc::driver::result::memcpy_htod_async(dst, &*slot, st.cu_stream())
+                        .expect("upload")
+                };
+                return;
+            }
+        }
+        // SAFETY: `src` outlives the copy: the stream is synchronised before returning.
+        unsafe {
+            cudarc::driver::result::memcpy_htod_async(dst, src, st.cu_stream()).expect("upload")
+        };
+        st.synchronize().expect("sync");
+    }
+}
+
+/// A timing event on the compute stream ([`Backend::mark`]).
+pub struct CuMark(cudarc::driver::CudaEvent);
+
+impl CuMark {
+    pub(crate) fn record(st: &Arc<CudaStream>) -> Option<Self> {
+        st.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT))
+            .ok()
+            .map(Self)
+    }
+}
+
+impl fastwan_core::backend::Mark for CuMark {
+    fn done(&self) -> bool {
+        self.0.is_complete()
+    }
+    fn wait(&self) {
+        self.0.synchronize().expect("event");
+    }
+    fn secs_since(&self, earlier: &dyn fastwan_core::backend::Mark) -> Option<f64> {
+        let e = earlier.as_any().downcast_ref::<CuMark>()?;
+        e.0.elapsed_ms(&self.0).ok().map(|ms| ms as f64 / 1e3)
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 }
 

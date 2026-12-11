@@ -5,9 +5,8 @@
 #
 # Mirrors h3-rs's container workflow, adapted: the RunPod worker is
 # smoke-tested with `worker --test-input` on one local job (below); there is
-# no serve smoke test here — CLI generate in a pod is the test route. The default branch of this repo
-# is claude/amazing-goldberg-k1pfhn (not main); the push trigger below
-# covers it, and `latest` is tagged only on the default branch.
+# no serve smoke test here — CLI generate in a pod is the test route. The
+# default branch is main; `latest` is tagged only on the default branch.
 name: container
 
 on:
@@ -64,6 +63,10 @@ jobs:
           docker run --rm fastwan:ci check --backend cpu
           # a memory plan on the CPU backend
           docker run --rm fastwan:ci plan --vram-gib 24 --backend cpu
+          # the tiny profile's exact Q4 budget, and its packaging check's help
+          docker run --rm fastwan:ci plan --profile tiny --vram-gib 2
+          docker run --rm fastwan:ci tiny-check --help
+          docker run --rm fastwan:ci decode-latents --help
           # an explicit backend never falls back: cuda without a GPU must fail
           if docker run --rm fastwan:ci check --backend cuda; then echo "--backend cuda ran without a GPU"; exit 1; fi
           # the RunPod worker on one local job (CPU check, no weights)

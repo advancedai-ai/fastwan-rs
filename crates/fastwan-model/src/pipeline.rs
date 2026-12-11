@@ -1,6 +1,6 @@
 //! Prompt embeddings → DMD denoise → TAEHV decode → RGB frames.
 
-use crate::{dit::WanDit, taehv::TaeHv};
+use crate::{clock::StepClock, dit::WanDit, taehv::TaeHv};
 use fastwan_core::{Result, backend::Backend, geometry::Geometry, rng::Rng, schedule::DmdSchedule};
 use std::time::Instant;
 
@@ -107,22 +107,29 @@ impl<B: Backend> Pipeline<B> {
         let x = be.upload(&rng.normal(n));
         let v = be.alloc(n);
         let noise = be.alloc(n);
+        // No sync per step: the host draws the next step's noise while the
+        // device runs this one (`clock::StepClock`).
+        let mut clock = StepClock::start(be);
+        let mut report = |done: Vec<(usize, f64)>, t: &mut Timings| {
+            for (index, secs) in done {
+                t.steps_s.push(secs);
+                on(Event::Step {
+                    index,
+                    total: mods.len(),
+                    secs,
+                });
+            }
+        };
         for (i, m) in mods.iter().enumerate() {
-            let t0 = Instant::now();
             self.dit.forward(be, &ws, &x, m, &prompt, &v);
             let (st, sn, renoise) = self.schedule.step_args(i);
             if renoise {
                 be.write(&noise, &rng.normal(n));
             }
             be.dmd_step(&x, &v, renoise.then_some(&noise), st, sn, n);
-            be.sync();
-            t.steps_s.push(t0.elapsed().as_secs_f64());
-            on(Event::Step {
-                index: i,
-                total: mods.len(),
-                secs: t0.elapsed().as_secs_f64(),
-            });
+            report(clock.step(be), t);
         }
+        report(clock.finish(), t);
         Ok(be.download(&x))
     }
 
@@ -138,9 +145,28 @@ impl<B: Backend> Pipeline<B> {
         self.decode_with(be, latent, g, chunk, t, &mut |_| {})
     }
 
-    pub fn decode_with(
-        &self,
+    /// Decode-only: the same TAEHV decode with no DiT at all. This is what
+    /// the browser does after the server returns latents, and what
+    /// `fastwan decode-latents` does: load only the TAEHV weights, feed it
+    /// a latent file (`fastwan_core::latent`), get RGB frames. `chunk` is
+    /// latent frames per decode chunk — 1 at 480p keeps the decoder peak
+    /// at ~271 MiB f32 (see `fastwan_core::tiny::budget`); chunking does
+    /// not change the frames (each MemBlock carries its last input frame
+    /// across a chunk boundary).
+    pub fn decode_only(
         be: &B,
+        tae: &TaeHv<B>,
+        latent: &[f32],
+        g: &Geometry,
+        chunk: usize,
+        t: &mut Timings,
+    ) -> Video {
+        Self::decode_only_with(be, tae, latent, g, chunk, t, &mut |_| {})
+    }
+
+    pub fn decode_only_with(
+        be: &B,
+        tae: &TaeHv<B>,
         latent: &[f32],
         g: &Geometry,
         chunk: usize,
@@ -149,13 +175,12 @@ impl<B: Backend> Pipeline<B> {
     ) -> Video {
         let t0 = Instant::now();
         let (lt, lh, lw) = g.latent();
-        let c = self.tae.cfg.latent_channels;
-        let mut st = self.tae.state();
+        let c = tae.cfg.latent_channels;
+        let mut st = tae.state();
         let mut out = Vec::new();
         let (mut width, mut height, mut frames) = (0, 0, 0);
         let chunk = chunk.max(1);
         let plane = lh * lw;
-        // [C, T, h, w] → frame-major [nfr, C, h, w] for one chunk.
         let gather = |f0: usize, nfr: usize| {
             let mut z = Vec::with_capacity(nfr * c * plane);
             for f in f0..f0 + nfr {
@@ -165,13 +190,10 @@ impl<B: Backend> Pipeline<B> {
             }
             z
         };
-        // Pipelined: chunk i+1 is queued on the device before chunk i is
-        // handed out, so the host side overlaps GPU work. The device packs
-        // each chunk to 8-bit RGBA (`Chunk::pack`); the host only drops alpha.
         let starts: Vec<usize> = (0..lt).step_by(chunk).collect();
         let launch = |st: &mut crate::taehv::DecodeState<B>, f0: usize| {
             let nfr = chunk.min(lt - f0);
-            let c = self.tae.launch_chunk(be, st, &gather(f0, nfr), nfr, lh, lw);
+            let c = tae.launch_chunk(be, st, &gather(f0, nfr), nfr, lh, lw);
             let packed = c.pack(be);
             (c, packed)
         };
@@ -207,6 +229,20 @@ impl<B: Backend> Pipeline<B> {
         }
     }
 
+    pub fn decode_with(
+        &self,
+        be: &B,
+        latent: &[f32],
+        g: &Geometry,
+        chunk: usize,
+        t: &mut Timings,
+        on: &mut dyn FnMut(Event<'_>),
+    ) -> Video {
+        // One decode path for both: full generation and decode-only share
+        // it, so a chunking change cannot make them disagree.
+        Self::decode_only_with(be, &self.tae, latent, g, chunk, t, on)
+    }
+
     pub fn generate(&self, be: &B, embeds: &[f32], opt: &Options) -> Result<(Video, Timings)> {
         self.generate_with(be, embeds, opt, &mut |_| {})
     }
@@ -223,5 +259,50 @@ impl<B: Backend> Pipeline<B> {
         let latent = self.denoise_with(be, embeds, opt, &mut t, on)?;
         let video = self.decode_with(be, &latent, &opt.geometry, opt.tae_chunk, &mut t, on);
         Ok((video, t))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fastwan_core::{config::TaeConfig, config::WanConfig, rng::Rng, weights::Synthetic};
+
+    /// Decode-only (TAEHV alone, no DiT) gives exactly the full pipeline's
+    /// decode of the same latent, at any chunk size — the split server /
+    /// browser path cannot drift from the monolithic one.
+    #[test]
+    fn decode_only_matches_pipeline_decode() {
+        let be = fastwan_cpu::Cpu;
+        let cfg = WanConfig::tiny();
+        let tae_cfg = TaeConfig::tiny();
+        let src = Synthetic { seed: 3 };
+        let tae = TaeHv::load(&be, tae_cfg, &src).unwrap();
+        let pipe = Pipeline {
+            dit: WanDit::load_with(
+                &be,
+                cfg.clone(),
+                &src,
+                fastwan_core::quant::WeightQuant::Native,
+            )
+            .unwrap(),
+            tae: TaeHv::load(&be, TaeConfig::tiny(), &src).unwrap(),
+            schedule: DmdSchedule::fastwan_1_3b(),
+        };
+        let g = Geometry {
+            width: 32,
+            height: 32,
+            frames: 9,
+        };
+        let (lt, lh, lw) = g.latent();
+        let latent: Vec<f32> = Rng::new(9).normal(cfg.in_channels * lt * lh * lw);
+        for chunk in [1, 2] {
+            let mut t1 = Timings::default();
+            let a = pipe.decode(&be, &latent, &g, chunk, &mut t1);
+            let mut t2 = Timings::default();
+            let b =
+                Pipeline::<fastwan_cpu::Cpu>::decode_only(&be, &tae, &latent, &g, chunk, &mut t2);
+            assert_eq!((a.frames, a.width, a.height), (b.frames, b.width, b.height));
+            assert_eq!(a.rgb, b.rgb, "chunk {chunk}");
+        }
     }
 }
