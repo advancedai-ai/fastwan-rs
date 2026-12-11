@@ -106,6 +106,18 @@ pub fn quantize_dit(
                     f16_bytes(&q.zeros),
                 ));
             }
+            WeightQuant::Sim {
+                bits, group, hqq, ..
+            } => {
+                // Expanded back to f16 under the plain name: any loader reads it.
+                let q = Q4::quantize_bits(&w, rows, cols, group, hqq, bits);
+                out.push((
+                    name.clone(),
+                    Dtype::F16,
+                    shape.clone(),
+                    f16_bytes(&q.dequantize()),
+                ));
+            }
             WeightQuant::Native => unreachable!(),
         }
     }
