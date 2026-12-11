@@ -35,13 +35,24 @@ pub enum WeightQuant {
     /// elsewhere the same arithmetic in f32 / bf16. Load-time only: not a
     /// stored file format.
     Fp8,
+    /// A quality experiment, not a device format: `bits`-bit codes made like
+    /// [`Q4`]'s (affine, `group` columns per scale / zero, optionally HQQ),
+    /// expanded back and stored at native precision. The pictures are what
+    /// a `bits`-bit kernel would make; memory and speed are native's. With
+    /// `ffn_only` the attention and gate linears are [`Q8`].
+    Sim {
+        bits: u8,
+        group: usize,
+        hqq: bool,
+        ffn_only: bool,
+    },
 }
 
 impl WeightQuant {
     /// The format of the non-FFN block linears.
     pub fn attn(self) -> Self {
         match self {
-            Self::Int4 { ffn_only: true, .. } => Self::Int8,
+            Self::Int4 { ffn_only: true, .. } | Self::Sim { ffn_only: true, .. } => Self::Int8,
             q => q,
         }
     }
@@ -83,6 +94,17 @@ impl std::fmt::Display for WeightQuant {
                 if *hqq { "-hqq" } else { "" },
                 if *ffn_only { "-ffn" } else { "" }
             ),
+            Self::Sim {
+                bits,
+                group,
+                hqq,
+                ffn_only,
+            } => write!(
+                f,
+                "sim{bits}{}-g{group}{}",
+                if *hqq { "-hqq" } else { "" },
+                if *ffn_only { "-ffn" } else { "" }
+            ),
         }
     }
 }
@@ -100,11 +122,28 @@ impl std::str::FromStr for WeightQuant {
                     Some(r) => (r, true),
                     None => (s, false),
                 };
-                let rest = s.strip_prefix("int4").ok_or_else(|| {
-                    format!(
-                        "unknown weight format `{s}` (native | int8 | fp8 | int4[-hqq][-gN][-ffn])"
-                    )
-                })?;
+                // sim<bits>[-hqq][-gN][-ffn]: the same grammar after the bits.
+                let (sim_bits, rest) = match s.strip_prefix("sim") {
+                    Some(r) => {
+                        let n = r.chars().take_while(|c| c.is_ascii_digit()).count();
+                        let bits: u8 = r[..n]
+                            .parse()
+                            .map_err(|_| format!("bad bit count in `{s}`"))?;
+                        if !(1..=4).contains(&bits) {
+                            return Err(format!("sim bits must be 1..=4, got {bits}"));
+                        }
+                        (Some(bits), &r[n..])
+                    }
+                    None => (
+                        None,
+                        s.strip_prefix("int4").ok_or_else(|| {
+                            format!(
+                                "unknown weight format `{s}` \
+                                 (native | int8 | fp8 | int4[-hqq][-gN][-ffn] | simB[-hqq][-gN][-ffn])"
+                            )
+                        })?,
+                    ),
+                };
                 let (hqq, rest) = match rest.strip_prefix("-hqq") {
                     Some(r) => (true, r),
                     None => (false, rest),
@@ -115,12 +154,20 @@ impl std::str::FromStr for WeightQuant {
                     None => return Err(format!("bad weight format `{s}`")),
                 };
                 if group == 0 || group % 8 != 0 {
-                    return Err(format!("int4 group must be a multiple of 8, got {group}"));
+                    return Err(format!("group must be a multiple of 8, got {group}"));
                 }
-                Ok(Self::Int4 {
-                    group,
-                    hqq,
-                    ffn_only,
+                Ok(match sim_bits {
+                    Some(bits) => Self::Sim {
+                        bits,
+                        group,
+                        hqq,
+                        ffn_only,
+                    },
+                    None => Self::Int4 {
+                        group,
+                        hqq,
+                        ffn_only,
+                    },
                 })
             }
         }
@@ -336,6 +383,21 @@ impl Q4 {
     /// `optimize_weights_proximal`: lp-norm 0.7, β 10, κ 1.01, ≤ 20 iters),
     /// which fits the zero to a sparse-error model instead of the extremes.
     pub fn quantize(data: &[f32], rows: usize, cols: usize, group: usize, hqq: bool) -> Self {
+        Self::quantize_bits(data, rows, cols, group, hqq, 4)
+    }
+
+    /// [`Q4::quantize`] with `bits` ≤ 4 bits per code (`2^bits` levels);
+    /// below 4 only for [`WeightQuant::Sim`] (no kernel reads those codes).
+    pub fn quantize_bits(
+        data: &[f32],
+        rows: usize,
+        cols: usize,
+        group: usize,
+        hqq: bool,
+        bits: u8,
+    ) -> Self {
+        assert!((1..=4).contains(&bits));
+        let top = ((1u32 << bits) - 1) as f32;
         assert_eq!(data.len(), rows * cols);
         let group = if cols.is_multiple_of(group) {
             group
@@ -361,9 +423,9 @@ impl Q4 {
                     .iter()
                     .fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
                 // HQQ's convention: inverse scale `is`, codes = round(w·is + z).
-                let is = if hi > lo { 15.0 / (hi - lo) } else { 1.0 };
+                let is = if hi > lo { top / (hi - lo) } else { 1.0 };
                 let mut z = -lo * is;
-                let code = |v: f32, z: f32| (v * is + z).round().clamp(0.0, 15.0);
+                let code = |v: f32, z: f32| (v * is + z).round().clamp(0.0, top);
                 if hqq {
                     let (p, mut beta, kappa) = (0.7f32, 10.0f32, 1.01f32);
                     let (mut best, mut best_z) = (f32::MAX, z);
@@ -637,6 +699,50 @@ mod tests {
         assert_eq!(
             "int4-hqq-g64-ffn".parse::<WeightQuant>().map(|q| q.attn()),
             Ok(WeightQuant::Int8)
+        );
+    }
+
+    #[test]
+    fn sim_formats_parse_and_fewer_bits_cost_more_error() {
+        assert_eq!(
+            "sim2-hqq-g32-ffn".parse(),
+            Ok(WeightQuant::Sim {
+                bits: 2,
+                group: 32,
+                hqq: true,
+                ffn_only: true
+            })
+        );
+        assert_eq!(
+            "sim3".parse::<WeightQuant>().map(|q| q.to_string()),
+            Ok("sim3-g64".to_string())
+        );
+        assert!("sim5".parse::<WeightQuant>().is_err());
+        assert!("sim".parse::<WeightQuant>().is_err());
+        assert_eq!(
+            "sim2-ffn"
+                .parse::<WeightQuant>()
+                .map(|q| q.for_key("blocks.3.attn1.to_q")),
+            Ok(WeightQuant::Int8)
+        );
+        let (rows, cols) = (16, 256);
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| (i * 7919 % 1009) as f32 / 1009.0 - 0.5)
+            .collect();
+        let err = |bits| -> f32 {
+            let q = Q4::quantize_bits(&w, rows, cols, 64, true, bits);
+            assert!(q.q.iter().all(|&c| (c as u32) < (1 << bits)));
+            w.iter()
+                .zip(q.dequantize())
+                .map(|(a, b)| (a - b).powi(2))
+                .sum()
+        };
+        let (e2, e3, e4) = (err(2), err(3), err(4));
+        assert!(e2 > e3 && e3 > e4, "{e2} {e3} {e4}");
+        // 4 bits through quantize_bits is Q4::quantize exactly.
+        assert_eq!(
+            Q4::quantize_bits(&w, rows, cols, 64, true, 4).q,
+            Q4::quantize(&w, rows, cols, 64, true).q
         );
     }
 

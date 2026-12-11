@@ -1,0 +1,41 @@
+# Build and conformance-check the Metal backend on macOS
+#
+# GitHub-hosted macos-15 runners are Apple Silicon Macs with a Metal GPU,
+# so `fastwan check --backend metal` is a real hardware gate here, not a
+# smoke test. Do NOT hide it behind continue-on-error: if the runner has
+# no Metal device, `check` fails loudly and the job goes red — that finding
+# is worth knowing, not papering over.
+name: macos
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  metal:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build with Metal
+        run: cargo build --release --features metal
+
+      - name: Metal conformance check (real gate)
+        run: ./target/release/fastwan check --backend metal
+
+      - name: CPU check (reference sanity)
+        run: ./target/release/fastwan check --backend cpu
