@@ -88,7 +88,7 @@ pub fn dit_stored_bytes(cfg: &WanConfig, quant: WeightQuant, has_gate: bool) -> 
                 .strip_suffix(".weight")
                 .map_or(WeightQuant::Native, |k| quant.for_key(k));
             match fmt {
-                WeightQuant::Native => elems * 2,
+                WeightQuant::Native | WeightQuant::Sim { .. } => elems * 2,
                 WeightQuant::Int8 => elems + elems / crate::quant::Q8_GROUP as u64 * 4,
                 WeightQuant::Int4 { group, .. } => {
                     elems / 2 + elems / group as u64 * 4

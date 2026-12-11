@@ -85,6 +85,13 @@ fn load_linear<B: Backend>(
             WeightQuant::Int4 { group, hqq, .. } => {
                 be.weight_q4(&Q4::quantize(&w, rows, cols, group, hqq))
             }
+            WeightQuant::Sim {
+                bits, group, hqq, ..
+            } => be.weight(
+                &Q4::quantize_bits(&w, rows, cols, group, hqq, bits).dequantize(),
+                rows,
+                cols,
+            ),
         }
     } else if stored.len() != keys.len() {
         return Err(err(format!("{keys:?}: only some are stored quantized")));
