@@ -114,19 +114,23 @@ pub fn from_bytes(bytes: &[u8]) -> Result<LatentFile> {
         Some(other) => {
             return Err(Error::Weights(format!(
                 "latent file: fastwan.latent = `{other}`, want `{LATENT_FORMAT}`"
-            )))
+            )));
         }
         None => {
             return Err(Error::Weights(
                 "not a fastwan latent file (missing fastwan.latent metadata)".into(),
-            ))
+            ));
         }
     }
     let width = parse_meta(&meta, "width")?;
     let height = parse_meta(&meta, "height")?;
     let frames = parse_meta(&meta, "frames")?;
     let seed = parse_meta(&meta, "seed")? as u64;
-    let g = Geometry { width, height, frames };
+    let g = Geometry {
+        width,
+        height,
+        frames,
+    };
     let cfg = WanConfig::fastwan_1_3b();
     g.validate(&cfg)?;
     let (t, h, w) = g.latent();
@@ -179,7 +183,9 @@ mod tests {
     #[test]
     fn round_trip_tiny_latent() {
         let g = geom();
-        let latent: Vec<f32> = (0..16 * 2 * 4 * 4).map(|i| i as f32 * 0.001 - 0.5).collect();
+        let latent: Vec<f32> = (0..16 * 2 * 4 * 4)
+            .map(|i| i as f32 * 0.001 - 0.5)
+            .collect();
         let bytes = to_bytes(&latent, &g, 7).unwrap();
         // 512 f32 = 2 KiB of data: the format is small by construction.
         assert!(bytes.len() < 4096, "{}", bytes.len());
@@ -201,7 +207,12 @@ mod tests {
             &HashMap::new(),
         )
         .unwrap();
-        assert!(from_bytes(&bytes).unwrap_err().to_string().contains("fastwan.latent"));
+        assert!(
+            from_bytes(&bytes)
+                .unwrap_err()
+                .to_string()
+                .contains("fastwan.latent")
+        );
     }
 
     #[test]

@@ -51,7 +51,13 @@ pub struct Plan {
 /// cross-attention cache. Shared with the tiny profile (`tiny::budget`),
 /// which needs the same numbers at exact Q4 weight bytes instead of the
 /// uniform `weight_bytes` [`plan`] uses.
-pub(crate) fn dit_activation_bytes(cfg: &WanConfig, s: u64, latent: u64, chunk: u64, a: u64) -> u64 {
+pub(crate) fn dit_activation_bytes(
+    cfg: &WanConfig,
+    s: u64,
+    latent: u64,
+    chunk: u64,
+    a: u64,
+) -> u64 {
     let d = cfg.dim() as u64;
     let elems = s * d // residual stream h
         + s * d // normed

@@ -92,9 +92,7 @@ pub fn dit_stored_bytes(cfg: &WanConfig, quant: WeightQuant, has_gate: bool) -> 
                 WeightQuant::Int8 => elems + elems / crate::quant::Q8_GROUP as u64 * 4,
                 // E4M3 codes and one f32 scale per output row.
                 WeightQuant::Fp8 => elems + shape[0] as u64 * 4,
-                WeightQuant::Int4 { group, .. } => {
-                    elems / 2 + elems / group as u64 * 4
-                }
+                WeightQuant::Int4 { group, .. } => elems / 2 + elems / group as u64 * 4,
             }
         })
         .sum()
@@ -142,8 +140,16 @@ impl std::fmt::Display for TinyBudget {
             "tiny {}×{}×{} (act {} B)",
             self.geometry.width, self.geometry.height, self.geometry.frames, self.act_bytes
         )?;
-        writeln!(f, "DiT Q4            {:>9.1} MiB", Self::mib(self.dit_q4_bytes))?;
-        writeln!(f, "TAEHV f16         {:>9.1} MiB", Self::mib(self.tae_bytes))?;
+        writeln!(
+            f,
+            "DiT Q4            {:>9.1} MiB",
+            Self::mib(self.dit_q4_bytes)
+        )?;
+        writeln!(
+            f,
+            "TAEHV f16         {:>9.1} MiB",
+            Self::mib(self.tae_bytes)
+        )?;
         writeln!(
             f,
             "cross-attn K/V    {:>9.1} MiB",
@@ -330,8 +336,14 @@ mod tests {
         assert!(b.fits_4gib, "{b}");
         assert!(b.decode_only_peak_bytes < 1 << 30, "{b}");
         // Generation peak is ~1.4 GiB f32; decode-only ~0.28 GiB.
-        assert!((1300.0..1500.0).contains(&TinyBudget::mib(b.generate_peak_bytes)), "{b}");
-        assert!((250.0..320.0).contains(&TinyBudget::mib(b.decode_only_peak_bytes)), "{b}");
+        assert!(
+            (1300.0..1500.0).contains(&TinyBudget::mib(b.generate_peak_bytes)),
+            "{b}"
+        );
+        assert!(
+            (250.0..320.0).contains(&TinyBudget::mib(b.decode_only_peak_bytes)),
+            "{b}"
+        );
     }
 
     #[test]
@@ -359,7 +371,10 @@ mod tests {
         let mut r = req();
         r.text_encoder = true;
         let e = validate(&r).unwrap_err();
-        assert!(e.contains("no UMT5") && e.contains("serve --profile tiny"), "{e}");
+        assert!(
+            e.contains("no UMT5") && e.contains("serve --profile tiny"),
+            "{e}"
+        );
         let mut r = req();
         r.embeds = false;
         assert!(validate(&r).unwrap_err().contains("--embeds"));

@@ -278,8 +278,13 @@ mod tests {
         let src = Synthetic { seed: 3 };
         let tae = TaeHv::load(&be, tae_cfg, &src).unwrap();
         let pipe = Pipeline {
-            dit: WanDit::load_with(&be, cfg.clone(), &src, fastwan_core::quant::WeightQuant::Native)
-                .unwrap(),
+            dit: WanDit::load_with(
+                &be,
+                cfg.clone(),
+                &src,
+                fastwan_core::quant::WeightQuant::Native,
+            )
+            .unwrap(),
             tae: TaeHv::load(&be, TaeConfig::tiny(), &src).unwrap(),
             schedule: DmdSchedule::fastwan_1_3b(),
         };
@@ -289,13 +294,13 @@ mod tests {
             frames: 9,
         };
         let (lt, lh, lw) = g.latent();
-        let latent: Vec<f32> =
-            Rng::new(9).normal(cfg.in_channels * lt * lh * lw);
+        let latent: Vec<f32> = Rng::new(9).normal(cfg.in_channels * lt * lh * lw);
         for chunk in [1, 2] {
             let mut t1 = Timings::default();
             let a = pipe.decode(&be, &latent, &g, chunk, &mut t1);
             let mut t2 = Timings::default();
-            let b = Pipeline::<fastwan_cpu::Cpu>::decode_only(&be, &tae, &latent, &g, chunk, &mut t2);
+            let b =
+                Pipeline::<fastwan_cpu::Cpu>::decode_only(&be, &tae, &latent, &g, chunk, &mut t2);
             assert_eq!((a.frames, a.width, a.height), (b.frames, b.width, b.height));
             assert_eq!(a.rgb, b.rgb, "chunk {chunk}");
         }

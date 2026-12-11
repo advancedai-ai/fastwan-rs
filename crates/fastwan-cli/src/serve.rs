@@ -41,15 +41,15 @@ use fastwan_core::{
     schedule::DmdSchedule,
     weights::{SafetensorsDir, Synthetic, missing, tae_manifest, wan_manifest},
 };
-use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, VecDeque};
-use std::hash::{Hash, Hasher};
 use fastwan_model::{
     dit::WanDit,
     pipeline::{Event, Options, Pipeline},
     taehv::TaeHv,
 };
 use serde_json::{Value, json};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
@@ -508,7 +508,6 @@ impl CachedEncoder {
             })
             .collect()
     }
-
 }
 
 /// What the engine needs from the prompt side.
@@ -1053,9 +1052,7 @@ fn validate_warm_prompt(p: &str) -> Result<String, String> {
 fn parse_warm_request(body: &str) -> Result<Vec<String>, String> {
     let v: Value = serde_json::from_str(body).map_err(|e| format!("body is not JSON: {e}"))?;
     if let Some(p) = v.get("prompt") {
-        let p = p
-            .as_str()
-            .ok_or("`prompt` must be a string.")?;
+        let p = p.as_str().ok_or("`prompt` must be a string.")?;
         return Ok(vec![validate_warm_prompt(p)?]);
     }
     if let Some(ps) = v.get("prompts") {
@@ -1064,9 +1061,7 @@ fn parse_warm_request(body: &str) -> Result<Vec<String>, String> {
             .ok_or("`prompts` must be an array of strings.")?;
         let mut out = Vec::with_capacity(ps.len());
         for p in ps {
-            let p = p
-                .as_str()
-                .ok_or("`prompts` must be an array of strings.")?;
+            let p = p.as_str().ok_or("`prompts` must be an array of strings.")?;
             out.push(validate_warm_prompt(p)?);
         }
         if out.is_empty() {
@@ -1334,9 +1329,19 @@ pub fn serve(
                 match parsed {
                     Err(e) => respond_json(req, 400, &json!({"error": e}), &cors),
                     Ok((prompt, geometry, seed, upscale)) => {
-                        match enqueue(&shared, &tx, prompt, geometry, seed, upscale, OutputKind::Video) {
+                        match enqueue(
+                            &shared,
+                            &tx,
+                            prompt,
+                            geometry,
+                            seed,
+                            upscale,
+                            OutputKind::Video,
+                        ) {
                             Err(e) => respond_json(req, 429, &json!({"error": e}), &cors),
-                            Ok(id) => respond_json(req, 200, &json!({"id": id, "seed": seed}), &cors),
+                            Ok(id) => {
+                                respond_json(req, 200, &json!({"id": id, "seed": seed}), &cors)
+                            }
                         }
                     }
                 }
@@ -1390,7 +1395,8 @@ pub fn serve(
                 match parsed {
                     Err(e) => respond_json(req, 400, &json!({"error": e}), &cors),
                     Ok((prompt, geometry, seed)) => {
-                        match enqueue(&shared, &tx, prompt, geometry, seed, 0, OutputKind::Latents) {
+                        match enqueue(&shared, &tx, prompt, geometry, seed, 0, OutputKind::Latents)
+                        {
                             Err(e) => respond_json(req, 429, &json!({"error": e}), &cors),
                             Ok(id) => respond_json(
                                 req,
@@ -1551,12 +1557,7 @@ pub fn serve(
                     }
                 }
                 if !done {
-                    respond_json(
-                        req,
-                        202,
-                        &json!({"status": "warming", "ids": ids}),
-                        &cors,
-                    );
+                    respond_json(req, 202, &json!({"status": "warming", "ids": ids}), &cors);
                     continue;
                 }
                 let already_warm = results.iter().all(|r| r["cache"] == "hit");
@@ -1762,16 +1763,14 @@ mod tests {
         assert!(parse_latents_request(r#"{"prompt": "   "}"#, &s).is_err());
         let long = "x".repeat(2001);
         assert!(parse_latents_request(&format!(r#"{{"prompt": "{long}"}}"#), &s).is_err());
-        assert!(parse_latents_request(
-            r#"{"prompt": "a red fox", "upscale": 2}"#,
-            &s
-        )
-        .is_err());
-        assert!(parse_latents_request(
-            r#"{"prompt": "a red fox", "width": 832, "height": 480, "frames": 81}"#,
-            &s
-        )
-        .is_err());
+        assert!(parse_latents_request(r#"{"prompt": "a red fox", "upscale": 2}"#, &s).is_err());
+        assert!(
+            parse_latents_request(
+                r#"{"prompt": "a red fox", "width": 832, "height": 480, "frames": 81}"#,
+                &s
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1783,7 +1782,16 @@ mod tests {
             height: 272,
             frames: 33,
         };
-        let id = enqueue(&shared, &tx, "a red fox".into(), g, 7, 0, OutputKind::Latents).unwrap();
+        let id = enqueue(
+            &shared,
+            &tx,
+            "a red fox".into(),
+            g,
+            7,
+            0,
+            OutputKind::Latents,
+        )
+        .unwrap();
         let v = shared.with(id, |j| j.status()).unwrap();
         assert_eq!(v["output"], "latents");
         assert_eq!(v["cache"], "");

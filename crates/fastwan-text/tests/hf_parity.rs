@@ -160,19 +160,20 @@ fn umt5_quantized_matches_plain() {
             .unwrap()
             .encode(&ids)
             .unwrap();
-        assert!(got.iter().all(|v| v.is_finite()), "UMT5 {kind}: non-finite output");
+        assert!(
+            got.iter().all(|v| v.is_finite()),
+            "UMT5 {kind}: non-finite output"
+        );
         let err = rel_err(&got, &plain);
-        let cos = plain
-            .iter()
-            .zip(&got)
-            .map(|(a, b)| a * b)
-            .sum::<f32>()
+        let cos = plain.iter().zip(&got).map(|(a, b)| a * b).sum::<f32>()
             / (plain.iter().map(|v| v * v).sum::<f32>().sqrt()
                 * got.iter().map(|v| v * v).sum::<f32>().sqrt());
         eprintln!("UMT5 {kind} vs plain: rel {err:e} cosine {cos:.6}");
-        assert!(err < rel_bound, "UMT5 {kind} differs from plain: rel {err:e}");
+        assert!(
+            err < rel_bound,
+            "UMT5 {kind} differs from plain: rel {err:e}"
+        );
         assert!(cos > cos_bound, "UMT5 {kind} cosine {cos}");
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 }
-
